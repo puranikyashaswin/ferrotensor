@@ -506,13 +506,15 @@ impl Coop {
         let seed_without_tuner =
             crate::calibrate::CalibrateMode::current() == crate::calibrate::CalibrateMode::On;
         let quant_env = coop_quant_policy_from_env(std::env::var(COOP_QUANT_ENV).ok().as_deref());
+        let mut flash = super::flash_coop::FlashCoop::new(frag, calibration);
+        flash.room = profile.max_workgroup_storage_bytes;
         Self {
             kernels: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             dispatches: AtomicU64::new(0),
             frag,
-            flash: Some(super::flash_coop::FlashCoop::new(frag, calibration)),
+            flash: Some(flash),
             routed: AtomicBool::new(true),
             forced,
             refused: AtomicBool::new(false),

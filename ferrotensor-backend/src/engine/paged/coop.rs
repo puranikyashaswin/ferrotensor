@@ -75,7 +75,9 @@ impl ComputeEngine {
         d: usize,
     ) -> Option<Arc<Kernel>> {
         let fits = WORKGROUP_BYTES <= self.small_m_max_bytes;
-        if !fits || !self.coop_sixteen() || !self.flash_coop_active() {
+        let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
+        let allowed = flash.is_some_and(|flash| flash.allows_heads_of(d as u32));
+        if !fits || !self.coop_sixteen() || !allowed {
             return None;
         }
         let build = || {

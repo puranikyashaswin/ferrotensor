@@ -87,52 +87,6 @@ fn rows_from_env(value: Option<&str>) -> u32 {
     }
 }
 
-/// Resolves whether cooperative flash attention is enabled from environment
-/// variables (`FERROTENSOR_FLASH_COOP`, `FERROTENSOR_FLASH_ROWS`) and cached
-/// hardware calibration. Sizes marked "found wrong" by Probe 4 stay off even
-/// when env vars are set; otherwise explicit environment settings beat
-/// calibration. `flash_coop_preferred == None` means cooperative flash
-/// attention was not available/timed when calibrating and preserves `default_on`.
-pub(super) fn resolve_flash_coop_enabled_for_frag(
-    env_coop: Option<&str>,
-    env_rows: Option<&str>,
-    default_on: bool,
-    frag: Frag,
-    calibration: Option<&crate::calibrate::HardwareCalibration>,
-) -> bool {
-    let frag_side = if frag == Frag::Eight { 8 } else { 16 };
-    if let Some(cal) = calibration {
-        if cal
-            .attention_fusion
-            .all_flash_coop_wrong_for_fragment(frag_side)
-        {
-            return false;
-        }
-    }
-    if let Some(val) = env_coop.map(str::trim).filter(|v| !v.is_empty()) {
-        return enabled_by(Some(val), default_on);
-    }
-    if matches!(env_rows.map(str::trim), Some("32" | "64")) {
-        return default_on;
-    }
-    if let Some(cal) = calibration {
-        if cal.attention_fusion.flash_coop_preferred == Some(false) {
-            return false;
-        }
-    }
-    default_on
-}
-
-#[cfg(test)]
-pub(super) fn resolve_flash_coop_enabled(
-    env_coop: Option<&str>,
-    env_rows: Option<&str>,
-    default_on: bool,
-    calibration: Option<&crate::calibrate::HardwareCalibration>,
-) -> bool {
-    resolve_flash_coop_enabled_for_frag(env_coop, env_rows, default_on, Frag::Sixteen, calibration)
-}
-
 /// Rows per workgroup for a call: `forced` (32 or 64) when set, else 32 when
 /// 64-row workgroups would leave SMs idle.
 fn rows_for(forced: u32, shape: Shape) -> u32 {
@@ -223,13 +177,19 @@ pub(super) struct FlashCoop {
     frag: Frag,
     /// One for each of [`KERNELS`].
     kernels: [Kernels; 3],
-    /// Initial policy from [`FLASH_COOP_ENV`] and calibration before any
-    /// runtime self-check refusal turns `enabled` off.
+    /// The device's workgroup memory in bytes. wgpu does not hold a kernel against it.
+    pub(super) room: u32,
+    /// What [`FLASH_COOP_ENV`] says, before any runtime self-check refusal turns `enabled` off.
     configured_enabled: bool,
     enabled: AtomicBool,
+    /// Whether the first-use check found the kernels for heads of 64, or for wider ones, wrong.
+    refused: [AtomicBool; 2],
+    /// Whether the environment asks for these kernels or their rows, which beats a calibration
+    /// that timed the plain kernels faster.
+    asked: bool,
     /// Rows per workgroup forced by the environment or a test; 0 picks per call.
     rows: AtomicU32,
-    /// Shape-scoped Probe 4 calibration consulted only when `rows == 0`.
+    /// Shape-scoped Probe 4 calibration. It runs heads of 64 and says nothing about others.
     calibrated: Mutex<Option<crate::calibrate::AttentionFusionCalibration>>,
     /// Calls routed to the forward kernel and to the backward pair so far.
     runs: (AtomicU64, AtomicU64),
@@ -260,11 +220,15 @@ impl FlashCoop {
     ) -> Self {
         // The engine builds this only on a device the policy let have
         // cooperative matrices, so the kernels are on unless the variable says no.
-        let configured_enabled =
-            resolve_flash_coop_enabled_for_frag(value, rows, true, frag, calibration);
+        let value = value.map(str::trim).filter(|v| !v.is_empty());
+        let rows = rows.map(str::trim);
+        let configured_enabled = enabled_by(value, true);
         Self {
             frag,
             kernels: [const { Kernels::new() }; 3],
+            room: u32::MAX,
+            refused: [const { AtomicBool::new(false) }; 2],
+            asked: value.is_some() || rows_from_env(rows) != 0,
             configured_enabled,
             enabled: AtomicBool::new(configured_enabled),
             rows: AtomicU32::new(rows_from_env(rows)),
@@ -275,12 +239,18 @@ impl FlashCoop {
         }
     }
 
-    /// The kernels with loops in the place of matrices, for a device that has none.
+    /// The kernels with loops in the place of matrices, for a device that has none. `text` may
+    /// change what they say.
     #[cfg(test)]
-    pub(super) fn emulating(ctx: &WgpuContext) -> Self {
-        let flash = Self::new_with_env(None, None, Frag::Sixteen, None);
+    pub(super) fn emulating(
+        ctx: &WgpuContext,
+        text: &dyn Fn((u32, u32), String) -> String,
+    ) -> Self {
+        let mut flash = Self::new_with_env(None, None, Frag::Sixteen, None);
+        // Software Vulkan runs a kernel that needs more than the 32 KiB it allows.
+        flash.room = 49_152;
         for size in KERNELS {
-            let mut src = source(size);
+            let mut src = text(size, source(size));
             if ctx.uses_immediates() {
                 src = immediate_source(&src);
             }
@@ -293,32 +263,57 @@ impl FlashCoop {
         flash
     }
 
-    /// Whether the kernels run on 16x16 matrices, but not for heads of `head_dim` values on a
-    /// device with `room` bytes of workgroup memory.
-    fn lacks_heads_of(&self, head_dim: u32, room: u32) -> bool {
-        let on = self.enabled.load(Relaxed) && !self.all_wrong_in_calibration();
-        on && self.frag == Frag::Sixteen && !self.has_kernels((NARROW, head_dim), room)
+    /// Whether the switch is on, and no calibration keeps heads of `head_dim` values off.
+    pub(super) fn allows_heads_of(&self, head_dim: u32) -> bool {
+        let forbidden = |rows| head_dim == 64 && self.calibration_forbids(rows);
+        self.enabled.load(Relaxed) && !(forbidden(NARROW) && forbidden(WIDE))
+    }
+
+    /// Whether the kernels run on 16x16 matrices, but not for heads of `head_dim` values.
+    fn lacks_heads_of(&self, head_dim: u32) -> bool {
+        let usable = [NARROW, WIDE].map(|rows| self.usable((rows, head_dim)));
+        self.frag == Frag::Sixteen && self.allows_heads_of(head_dim) && usable == [false; 2]
     }
 
     /// Whether there are kernels for `size`, the rows per workgroup and the values of a head,
-    /// and `room` bytes of workgroup memory hold them. wgpu does not hold a kernel against the
-    /// device's limit.
-    fn has_kernels(&self, (rows, head_dim): (u32, u32), room: u32) -> bool {
+    /// and the device's workgroup memory holds them.
+    fn has_kernels(&self, (rows, head_dim): (u32, u32)) -> bool {
         let written = match self.frag {
-            Frag::Eight => head_dim == 64,
+            Frag::Eight => (rows, head_dim) == (NARROW, 64),
             Frag::Sixteen => KERNELS.contains(&(rows, head_dim)),
         };
-        written && flash_coop_gen::workgroup_bytes(self.frag, rows, head_dim) <= room
+        written && flash_coop_gen::workgroup_bytes(self.frag, rows, head_dim) <= self.room
     }
 
-    /// Whether every cooperative flash row size on this fragment was found wrong.
-    fn all_wrong_in_calibration(&self) -> bool {
-        let frag_side = if self.frag == Frag::Eight { 8 } else { 16 };
-        self.calibrated
+    /// Whether the kernels for `size` may run: they are there, and neither the first-use check
+    /// nor a calibration speaks against them.
+    fn usable(&self, (rows, head_dim): (u32, u32)) -> bool {
+        self.has_kernels((rows, head_dim))
+            && !self.refused(head_dim).load(Relaxed)
+            && !(head_dim == 64 && self.calibration_forbids(rows))
+    }
+
+    /// Whether the first-use check found the kernels for heads of `head_dim` values wrong.
+    pub(super) fn refused(&self, head_dim: u32) -> &AtomicBool {
+        &self.refused[usize::from(head_dim > 64)]
+    }
+
+    /// The head sizes that calls of this device can have on these kernels, if their check passes.
+    pub(super) fn head_sizes(&self) -> Vec<u32> {
+        let mut sizes = vec![64, 128];
+        sizes.retain(|&d| self.has_kernels((NARROW, d)) && self.allows_heads_of(d));
+        sizes
+    }
+
+    /// Whether the calibration speaks against `rows` rows per workgroup for heads of 64.
+    fn calibration_forbids(&self, rows: u32) -> bool {
+        let calibrated = self
+            .calibrated
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|af| af.all_flash_coop_wrong_for_fragment(frag_side))
+            .unwrap_or_else(PoisonError::into_inner);
+        calibrated.as_ref().is_some_and(|af| {
+            af.is_flash_row_wrong(rows) || !self.asked && af.flash_coop_preferred == Some(false)
+        })
     }
 
     /// The rows per workgroup this call runs with.
@@ -331,13 +326,12 @@ impl FlashCoop {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if let Some(af) = cal.as_ref() {
-            if af.is_flash_row_wrong(NARROW) && !af.is_flash_row_wrong(WIDE) {
-                return WIDE;
-            }
-            if af.is_flash_row_wrong(WIDE) && !af.is_flash_row_wrong(NARROW) {
-                return NARROW;
-            }
+        let out = [NARROW, WIDE].map(|rows| {
+            let wrong = cal.as_ref().is_some_and(|af| af.is_flash_row_wrong(rows));
+            wrong || !self.has_kernels((rows, 64))
+        });
+        if out[0] != out[1] {
+            return if out[0] { WIDE } else { NARROW };
         }
         let forced = self.rows.load(Relaxed);
         if forced == NARROW || forced == WIDE {
@@ -503,7 +497,7 @@ impl ComputeEngine {
     }
 
     /// Whether cooperative flash attention was enabled by policy/env at engine
-    /// creation (false when `FERROTENSOR_FLASH_COOP=0` or calibration turned it off).
+    /// creation (false when `FERROTENSOR_FLASH_COOP=0`).
     #[must_use]
     pub(super) fn flash_coop_configured_enabled(&self) -> bool {
         self.coop
@@ -620,7 +614,7 @@ impl ComputeEngine {
     pub fn lacks_coop_attention(&self, head_dim: usize) -> bool {
         let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
         let head_dim = u32::try_from(head_dim).unwrap_or(u32::MAX);
-        flash.is_some_and(|flash| flash.lacks_heads_of(head_dim, self.small_m_max_bytes))
+        flash.is_some_and(|flash| flash.lacks_heads_of(head_dim))
     }
 
     /// Whether a call of this shape runs on the cooperative kernels.
@@ -633,12 +627,9 @@ impl ComputeEngine {
         let Some(flash) = self.coop.as_ref().and_then(|c| c.flash.as_ref()) else {
             return false;
         };
-        if flash.all_wrong_in_calibration() {
-            return false;
-        }
         let rows = flash.rows(shape);
         flash.enabled.load(Relaxed)
-            && flash.has_kernels((rows, shape.head_dim), self.small_m_max_bytes)
+            && flash.usable((rows, shape.head_dim))
             && !has_mask
             && opts.window == 0
             && opts.dropout_prob == 0.0
@@ -805,17 +796,37 @@ mod tests {
 
     #[test]
     fn the_kernels_take_heads_of_64_and_128_values_where_they_fit() {
-        const KIB: u32 = 1024;
-        let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
-        assert!(!flash.lacks_heads_of(64, 48 * KIB) && !flash.lacks_heads_of(128, 48 * KIB));
-        assert!(flash.lacks_heads_of(96, 48 * KIB) && flash.lacks_heads_of(256, 48 * KIB));
-        assert!(flash.lacks_heads_of(128, 32 * KIB));
-        assert!(!flash.has_kernels((64, 128), u32::MAX));
-        let off = FlashCoop::new_with_env(Some("0"), None, Frag::Sixteen, None);
-        assert!(!off.lacks_heads_of(96, 48 * KIB));
-        let apple = FlashCoop::new_with_env(None, None, Frag::Eight, None);
-        assert!(apple.configured_enabled && !apple.lacks_heads_of(128, 32 * KIB));
-        assert!(apple.has_kernels((32, 64), 32 * KIB) && !apple.has_kernels((32, 128), 32 * KIB));
+        let on = |value, frag, room_kib: u32| {
+            let mut flash = FlashCoop::new_with_env(value, None, frag, None);
+            flash.room = room_kib * 1024;
+            flash
+        };
+        let flash = on(None, Frag::Sixteen, 48);
+        assert!(!flash.lacks_heads_of(64) && !flash.lacks_heads_of(128));
+        assert!(flash.lacks_heads_of(96) && flash.lacks_heads_of(256));
+        assert!(!flash.usable((64, 128)));
+        assert_eq!(flash.head_sizes(), [64, 128]);
+        // 32 rows of heads of 64 fit where 64 rows do not.
+        let small = on(None, Frag::Sixteen, 40);
+        assert!(small.lacks_heads_of(128) && !small.lacks_heads_of(64));
+        assert_eq!(small.rows(shape(8, 32, 1024)), 32);
+        small.rows.store(64, super::Relaxed);
+        assert_eq!(small.rows(shape(8, 32, 1024)), 32);
+        assert!(on(None, Frag::Sixteen, 32).head_sizes().is_empty());
+        assert!(!on(Some("0"), Frag::Sixteen, 48).lacks_heads_of(96));
+        let apple = on(None, Frag::Eight, 32);
+        assert!(apple.configured_enabled && !apple.lacks_heads_of(128));
+        assert_eq!(apple.head_sizes(), [64]);
+    }
+
+    #[test]
+    fn a_refused_head_size_leaves_the_other_on() {
+        for (refused, other) in [(64, 128), (128, 64)] {
+            let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
+            flash.refused(refused).store(true, super::Relaxed);
+            assert!(!flash.usable((32, refused)) && flash.lacks_heads_of(refused));
+            assert!(flash.usable((32, other)) && !flash.lacks_heads_of(other));
+        }
     }
 
     #[test]
@@ -1153,6 +1164,18 @@ mod tests {
         assert_eq!(flash.rows(shape(1, 32, 512)), 64);
     }
 
+    /// Whether heads of 64 run on the kernels with these values of [`super::FLASH_COOP_ENV`] and
+    /// [`super::FLASH_ROWS_ENV`] and this calibration.
+    fn takes_64(
+        (value, rows): (Option<&str>, Option<&str>),
+        frag: Frag,
+        calibration: &crate::calibrate::HardwareCalibration,
+    ) -> bool {
+        let flash = FlashCoop::new_with_env(value, rows, frag, Some(calibration));
+        let rows = flash.rows(shape(1, 9, 256));
+        flash.enabled.load(super::Relaxed) && flash.usable((rows, 64))
+    }
+
     #[test]
     fn standard_attention_winner_disables_flash_coop() {
         let mut cal = crate::calibrate::HardwareCalibration::test_stub();
@@ -1160,23 +1183,16 @@ mod tests {
         cal.attention_fusion.flash_coop_preferred = Some(false);
 
         assert!(
-            !super::resolve_flash_coop_enabled(None, None, true, Some(&cal)),
+            !takes_64((None, None), Frag::Sixteen, &cal),
             "standard attention winner must disable flash_coop when env vars are unset"
         );
-        assert!(super::resolve_flash_coop_enabled(
-            Some("1"),
-            None,
-            true,
-            Some(&cal)
-        ));
-        assert!(super::resolve_flash_coop_enabled(
-            None,
-            Some("32"),
-            true,
-            Some(&cal)
-        ));
-        let flash = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal));
+        assert!(takes_64((Some("1"), None), Frag::Sixteen, &cal));
+        assert!(takes_64((None, Some("32")), Frag::Sixteen, &cal));
+        let flash = super::FlashCoop::new_with_env(None, None, Frag::Sixteen, Some(&cal));
         assert_eq!(flash.rows.load(super::Relaxed), 0);
+        assert!(!flash.usable((64, 64)) && !flash.allows_heads_of(64));
+        assert!(flash.usable((32, 128)) && flash.allows_heads_of(128));
+        assert_eq!(flash.head_sizes(), [128]);
     }
 
     #[test]
@@ -1205,7 +1221,7 @@ mod tests {
             .collect();
         cal.attention_fusion = crate::calibrate::finalize_attention_fusion_for_test(buckets);
         assert!(
-            super::resolve_flash_coop_enabled(None, None, true, Some(&cal)),
+            takes_64((None, None), Frag::Sixteen, &cal),
             "untimed/unavailable flash_coop must not disable cooperative attention in later runs"
         );
     }
@@ -1282,20 +1298,8 @@ mod tests {
             vec![mk(256, None, Some(50.0)), mk(512, None, Some(95.0))],
             vec![32],
         );
-        assert!(super::resolve_flash_coop_enabled_for_frag(
-            None,
-            None,
-            true,
-            super::Frag::Sixteen,
-            Some(&cal_w32)
-        ));
-        assert!(!super::resolve_flash_coop_enabled_for_frag(
-            None,
-            None,
-            true,
-            super::Frag::Eight,
-            Some(&cal_w32)
-        ));
+        assert!(takes_64((None, None), Frag::Sixteen, &cal_w32));
+        assert!(!takes_64((None, None), Frag::Eight, &cal_w32));
         let f_w32 = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal_w32));
         assert_eq!(f_w32.rows(shape(1, 4, 64)), 64);
         assert_eq!(f_w32.rows(shape(1, 9, 256)), 64);
@@ -1303,8 +1307,7 @@ mod tests {
         f_w32.rows.store(32, super::Relaxed);
         assert_eq!(f_w32.rows(shape(1, 9, 256)), 64);
         let f_w32_apple = super::FlashCoop::new(super::Frag::Eight, Some(&cal_w32));
-        assert!(!f_w32_apple.enabled.load(super::Relaxed));
-        assert!(f_w32_apple.all_wrong_in_calibration());
+        assert!(!f_w32_apple.usable((32, 64)));
 
         // Only 64 wrong, 32 fastest: never pick 64 even on huge grids or forced 64.
         let mut cal_w64 = crate::calibrate::HardwareCalibration::test_stub();
@@ -1324,21 +1327,12 @@ mod tests {
             vec![mk(256, None, None), mk(512, None, None)],
             vec![32, 64],
         );
-        assert!(!super::resolve_flash_coop_enabled(
-            None,
-            None,
-            true,
-            Some(&cal_both)
-        ));
-        assert!(!super::resolve_flash_coop_enabled(
-            Some("1"),
-            None,
-            true,
-            Some(&cal_both)
-        ));
+        assert!(!takes_64((None, None), Frag::Sixteen, &cal_both));
+        assert!(!takes_64((Some("1"), None), Frag::Sixteen, &cal_both));
         let f_both = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal_both));
-        assert!(!f_both.enabled.load(super::Relaxed));
-        assert!(f_both.all_wrong_in_calibration());
+        assert!(!f_both.usable((32, 64)) && !f_both.usable((64, 64)));
+        // Nobody ran heads of 128 there.
+        assert!(f_both.usable((32, 128)) && !f_both.lacks_heads_of(64));
     }
 
     /// An attention call for heads of any size.
@@ -1580,9 +1574,8 @@ mod tests {
             return None;
         };
         if !engine.flash_coop_available() {
-            engine.coop.as_mut().unwrap().flash = Some(FlashCoop::emulating(&ctx));
-            // Software Vulkan runs a kernel that needs more than the 32 KiB it allows.
-            engine.small_m_max_bytes = 49_152;
+            let flash = FlashCoop::emulating(&ctx, &|_, text| text);
+            engine.coop.as_mut().unwrap().flash = Some(flash);
         }
         Some((ctx, engine))
     }
