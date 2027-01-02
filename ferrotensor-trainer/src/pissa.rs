@@ -447,6 +447,12 @@ pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
              the model's internal names (model.layers.N.self_attn.*)"
                 .to_string(),
         ),
+        Architecture::GptJ => Err(
+            "--lora-init pissa does not support GPT-J checkpoints (gptj): their tensor names \
+             (transformer.h.N.attn.*) differ from the model's internal names \
+             (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
         Architecture::Opt => Err(
             "--lora-init pissa does not support OPT checkpoints: their tensor names \
              (model.decoder.layers.N.*) differ from the model's internal names (model.layers.N.*)"
@@ -1410,6 +1416,24 @@ mod tests {
         }));
         let e = check_family(&phi).expect_err("phi");
         assert!(e.contains("Phi") && e.contains("phi"), "{e}");
+        let gptj = config(serde_json::json!({
+            "activation_function": "gelu_new",
+            "architectures": ["GPTJForCausalLM"],
+            "layer_norm_epsilon": 1e-05,
+            "model_type": "gptj",
+            "n_embd": 4096,
+            "n_head": 16,
+            "n_inner": null,
+            "n_layer": 28,
+            "n_positions": 2048,
+            "rotary": true,
+            "rotary_dim": 64,
+            "scale_attn_weights": true,
+            "tie_word_embeddings": false,
+            "vocab_size": 50400
+        }));
+        let e = check_family(&gptj).expect_err("gptj");
+        assert!(e.contains("GPT-J") && e.contains("gptj"), "{e}");
     }
 
     #[test]

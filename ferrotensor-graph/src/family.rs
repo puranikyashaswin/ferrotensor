@@ -33,6 +33,7 @@ pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "gpt2",
     "gpt_neo",
     "gpt_neox",
+    "gptj",
     "granite",
     "lfm2",
     "llama",
@@ -69,6 +70,12 @@ pub const PHI_DEFAULT_PARTIAL_ROTARY_FACTOR: f64 = 0.5;
 
 /// Default `rope_theta` of `PhiConfig` in `transformers` 5.27.1.
 pub const PHI_DEFAULT_ROPE_THETA: f64 = 10_000.0;
+
+/// Default `rotary_dim` of `GPTJConfig` in `transformers`.
+pub const GPTJ_DEFAULT_ROTARY_DIM: usize = 64;
+
+/// RoPE base of GPT-J, fixed in the code of `transformers`.
+pub const GPTJ_ROPE_THETA: f64 = 10_000.0;
 
 /// Default `window_size` of `GPTNeoConfig` in `transformers` 5.27.1.
 const GPT_NEO_DEFAULT_WINDOW_SIZE: usize = 256;
@@ -120,6 +127,12 @@ pub enum Architecture {
     /// `attention.dense`, and a plain two-matrix MLP (`dense_h_to_4h`,
     /// `dense_4h_to_h`).
     GptNeoX,
+    /// GPT-J naming: one shared LayerNorm with a bias, parallel attention and
+    /// MLP residuals, partial RoPE over neighbouring pairs, no bias in
+    /// attention, a plain MLP with biases (`fc_in`, `fc_out`), and untied
+    /// `lm_head` with a bias. The rows of `q_proj` and `k_proj` are put in the
+    /// order of the kernels at load.
+    GptJ,
     /// OPT naming: LayerNorm with a bias, learned position embeddings with
     /// fixed offset 2, no RoPE, separate q/k/v/out projections and a plain
     /// two-matrix MLP (`fc1`, `fc2`).
@@ -146,6 +159,7 @@ impl Architecture {
             Self::Gpt2 => &GPT2_NAMES,
             Self::GptNeo => &GPT_NEO_NAMES,
             Self::GptNeoX => &GPT_NEOX_NAMES,
+            Self::GptJ => &GPTJ_NAMES,
             Self::Opt => &OPT_NAMES,
             Self::Phi => &PHI_NAMES,
             Self::Starcoder2 => &STARCODER2_NAMES,
@@ -340,6 +354,21 @@ pub(crate) const GPT_NEOX_NAMES: Names = Names {
     final_norms: &["final_layer_norm"],
 };
 
+/// GPT-J names, relative to the optional `transformer.` prefix. The empty
+/// `ffn_norm` means the shared `ln_1` feeds both branches, and the empty gate
+/// name says the MLP has no gate.
+pub(crate) const GPTJ_NAMES: Names = Names {
+    layers: "h",
+    operator_norm: "ln_1",
+    ffn_norm: "",
+    attn: "attn",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "out_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "fc_in", "fc_out"],
+    final_norms: &["ln_f"],
+};
+
 /// OPT names, relative to the optional `model.` prefix (`model.decoder.*` for
 /// `OPTForCausalLM`, `decoder.*` for base `OPTModel`). The empty `mlp` name
 /// says `fc1` and `fc2` sit directly on the layer, and the empty gate name
@@ -407,6 +436,9 @@ pub struct FamilySpec {
     pub rope_theta: f64,
     /// Fraction of each head rotated by RoPE (`1.0` for full RoPE).
     pub partial_rotary_factor: f64,
+    /// The number of leading values of each head that RoPE turns, when the
+    /// config gives it as a number (GPT-J).
+    pub explicit_rotary_dim: Option<usize>,
     /// Whether attention and MLP run in parallel from the same input residual.
     pub parallel_residual: bool,
     /// The `model_type` assumed when `config.json` omitted it (`"lfm2"` or
@@ -447,6 +479,7 @@ impl FamilySpec {
             | Architecture::Bloom
             | Architecture::Gpt2
             | Architecture::GptNeoX
+            | Architecture::GptJ
             | Architecture::Opt
             | Architecture::Phi
             | Architecture::Starcoder2 => {
@@ -500,11 +533,13 @@ impl FamilySpec {
     }
 
     /// Leading dimensions of each head rotated by RoPE
-    /// (`int(head_dim * partial_rotary_factor)` for GPT-NeoX and Phi,
-    /// `head_dim` otherwise).
+    /// (`explicit_rotary_dim` when set, else `int(head_dim *
+    /// partial_rotary_factor)` for GPT-NeoX and Phi, and `head_dim` otherwise).
     #[must_use]
     pub fn rotary_dim(&self, head_dim: usize) -> usize {
-        if matches!(self.architecture, Architecture::GptNeoX | Architecture::Phi) {
+        if let Some(rotary_dim) = self.explicit_rotary_dim {
+            rotary_dim
+        } else if matches!(self.architecture, Architecture::GptNeoX | Architecture::Phi) {
             (head_dim as f64 * self.partial_rotary_factor) as usize
         } else {
             head_dim
@@ -777,6 +812,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let gpt2 = model_type == Some("gpt2");
     let gpt_neo = model_type == Some("gpt_neo");
     let gpt_neox = model_type == Some("gpt_neox");
+    let gptj = model_type == Some("gptj");
     let opt = model_type == Some("opt");
     let phi = model_type == Some("phi");
     let starcoder2 = model_type == Some("starcoder2");
@@ -784,6 +820,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         && !gpt2
         && !gpt_neo
         && !gpt_neox
+        && !gptj
         && !opt
         && !phi
         && !starcoder2
@@ -798,6 +835,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::GptNeo, GPT_NEO_NAMES)
     } else if gpt_neox {
         (Architecture::GptNeoX, GPT_NEOX_NAMES)
+    } else if gptj {
+        (Architecture::GptJ, GPTJ_NAMES)
     } else if opt {
         (Architecture::Opt, OPT_NAMES)
     } else if phi {
@@ -813,7 +852,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let act = if bloom {
         // BLOOM has no activation key and always uses tanh GELU (bloom_gelu_forward).
         Act::GeluTanh
-    } else if gpt2 || gpt_neo {
+    } else if gpt2 || gpt_neo || gptj {
         parse_act(
             config.hidden_act.as_deref(),
             Act::GeluTanh,
@@ -844,11 +883,19 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     if phi {
         refuse_phi_options(config)?;
     }
+    if gptj {
+        refuse_gptj_options(config)?;
+    }
     if starcoder2 {
         refuse_starcoder2_options(config)?;
     }
 
     let rope = rope_scaling(config).map_err(BuildError::Other)?;
+    if gptj && rope.is_some() {
+        return Err(BuildError::Other(
+            "rope scaling is not supported for gptj".into(),
+        ));
+    }
     let default_theta = if model_type == Some("smollm3") {
         SMOLLM3_DEFAULT_ROPE_THETA
     } else {
@@ -884,9 +931,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         let head_dim = config
             .head_dim
             .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
             )));
         }
         let rotary_dim = (head_dim as f64 * factor) as usize;
@@ -922,9 +969,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         let head_dim = config
             .head_dim
             .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
             )));
         }
         let rotary_dim = (head_dim as f64 * factor) as usize;
@@ -934,6 +981,22 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             )));
         }
         (theta, factor)
+    } else if gptj {
+        let head_dim = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
+            )));
+        }
+        let rotary_dim = config.rotary_dim.unwrap_or(GPTJ_DEFAULT_ROTARY_DIM);
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
+            return Err(BuildError::Other(format!(
+                "rotary_dim ({rotary_dim}) is not supported for gptj: it must be positive, even and at most head_dim ({head_dim})"
+            )));
+        }
+        (GPTJ_ROPE_THETA, rotary_dim as f64 / head_dim as f64)
     } else {
         let theta = config
             .rope_theta
@@ -941,7 +1004,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             .unwrap_or(default_theta);
         (theta, 1.0)
     };
-    let parallel_residual = phi || (gpt_neox && config.use_parallel_residual.unwrap_or(true));
+    let parallel_residual =
+        phi || gptj || (gpt_neox && config.use_parallel_residual.unwrap_or(true));
     let rope_layers = if model_type == Some("smollm3") {
         smollm3_rope_layers(config)?
     } else {
@@ -1006,9 +1070,10 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
             (NormKind::Layer, Positions::Learned, false)
         }
-        Architecture::GptNeoX | Architecture::Phi | Architecture::Starcoder2 => {
-            (NormKind::Layer, Positions::Rope, false)
-        }
+        Architecture::GptNeoX
+        | Architecture::GptJ
+        | Architecture::Phi
+        | Architecture::Starcoder2 => (NormKind::Layer, Positions::Rope, false),
         Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
     };
 
@@ -1022,6 +1087,11 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         rope,
         rope_theta,
         partial_rotary_factor,
+        explicit_rotary_dim: if gptj {
+            Some(config.rotary_dim.unwrap_or(GPTJ_DEFAULT_ROTARY_DIM))
+        } else {
+            None
+        },
         parallel_residual,
         assumed_model_type: assumed_model_type(config),
         embedding_scale,
@@ -1276,22 +1346,96 @@ fn refuse_phi_options(config: &Lfm2Config) -> Result<(), BuildError> {
                 .into(),
         ));
     }
-    if !config.layer_types.is_empty() {
-        if config.layer_types.len() != config.num_hidden_layers {
+    refuse_full_attention_layer_types(config)?;
+    Ok(())
+}
+
+/// Refuses `layer_types` that are not all `full_attention`, one per layer.
+fn refuse_full_attention_layer_types(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.layer_types.is_empty() {
+        return Ok(());
+    }
+    if config.layer_types.len() != config.num_hidden_layers {
+        return Err(BuildError::Other(format!(
+            "layer_types has {} entries for {} layers",
+            config.layer_types.len(),
+            config.num_hidden_layers
+        )));
+    }
+    for (index, layer_type) in config.layer_types.iter().enumerate() {
+        if layer_type != "full_attention" {
             return Err(BuildError::Other(format!(
-                "layer_types has {} entries for {} layers",
-                config.layer_types.len(),
-                config.num_hidden_layers
+                "layer {index} is {layer_type:?}; only full attention is supported"
             )));
         }
-        for (index, layer_type) in config.layer_types.iter().enumerate() {
-            if layer_type != "full_attention" {
-                return Err(BuildError::Other(format!(
-                    "layer {index} is {layer_type:?}; only full attention is supported"
-                )));
-            }
+    }
+    Ok(())
+}
+
+/// Refuses the GPT-J config options that the forward pass does not compute.
+fn refuse_gptj_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.rotary == Some(false) {
+        return Err(BuildError::Other(
+            "rotary false is not supported for gptj: GPT-J always applies RoPE".into(),
+        ));
+    }
+    if config.scale_attn_weights == Some(false) {
+        return Err(BuildError::Other(
+            "scale_attn_weights false is not supported for gptj: \
+             attention divides its scores by the square root of the head size"
+                .into(),
+        ));
+    }
+    if config.tie_word_embeddings == Some(true) {
+        return Err(BuildError::Other(
+            "tie_word_embeddings true is not supported for gptj: lm_head.weight and lm_head.bias must both be present"
+                .into(),
+        ));
+    }
+    if let Some(kv) = config
+        .num_key_value_heads
+        .filter(|&kv| kv != config.num_attention_heads)
+    {
+        return Err(BuildError::Other(format!(
+            "num_key_value_heads {kv} is not supported for gptj: every head has its own keys and values"
+        )));
+    }
+    let heads = config.num_attention_heads;
+    if let Some(head_dim) = config.head_dim {
+        if head_dim.saturating_mul(heads) != config.hidden_size {
+            return Err(BuildError::Other(format!(
+                "head_dim ({head_dim}) * num_attention_heads ({heads}) != hidden_size ({}); gptj has no separate head_dim",
+                config.hidden_size
+            )));
+        }
+    } else if heads == 0 || !config.hidden_size.is_multiple_of(heads) {
+        return Err(BuildError::Other(format!(
+            "hidden_size ({}) is not divisible by num_attention_heads ({heads}); gptj has no separate head_dim",
+            config.hidden_size
+        )));
+    }
+    for (source, rope) in [
+        ("rope_scaling", &config.rope_scaling),
+        ("rope_parameters", &config.rope_parameters),
+    ] {
+        let Some(rope) = rope else { continue };
+        if let Some(theta) = rope.rope_theta.filter(|&t| t != GPTJ_ROPE_THETA) {
+            return Err(BuildError::Other(format!(
+                "rope_theta {theta} is not supported for gptj: its RoPE base is always 10000"
+            )));
+        }
+        if rope.partial_rotary_factor.is_some() {
+            return Err(BuildError::Other(format!(
+                "partial_rotary_factor in {source} is not supported for gptj: rotary_dim sets the turned part for gptj"
+            )));
         }
     }
+    if let Some(theta) = config.rope_theta.filter(|&theta| theta != GPTJ_ROPE_THETA) {
+        return Err(BuildError::Other(format!(
+            "rope_theta {theta} is not supported for gptj: its RoPE base is always 10000"
+        )));
+    }
+    refuse_full_attention_layer_types(config)?;
     Ok(())
 }
 
@@ -2476,6 +2620,7 @@ mod tests {
                 "gpt2" => gpt2_config(),
                 "gpt_neo" => gpt_neo_config(),
                 "gpt_neox" => gpt_neox_config(),
+                "gptj" => gptj_config(),
                 "granite" => granite_config(),
                 "lfm2" => lfm2_config(),
                 "mistral" => mistral_config(),
@@ -2941,6 +3086,14 @@ mod tests {
             serde_json::json!({"use_parallel_residual": false}),
         ));
         assert!(!seq.parallel_residual);
+
+        for head_dim in [132, 192, 256] {
+            let wide = spec_of(with(
+                gpt_neox_config(),
+                serde_json::json!({"head_dim": head_dim}),
+            ));
+            assert_eq!(wide.architecture, Architecture::GptNeoX);
+        }
     }
 
     #[test]
@@ -2972,11 +3125,11 @@ mod tests {
             ),
             (
                 serde_json::json!({"head_dim": 15}),
-                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
-                serde_json::json!({"head_dim": 130}),
-                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                serde_json::json!({"head_dim": 258}),
+                "head_dim 258 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
                 serde_json::json!({"use_sliding_window": true}),
@@ -3310,6 +3463,14 @@ mod tests {
         assert_eq!(new_rope.rope_theta, 50_000.0);
         assert_eq!(new_rope.partial_rotary_factor, 0.5);
         assert_eq!(new_rope.rotary_dim(20), 10);
+
+        for head_dim in [132, 192, 256] {
+            let wide = spec_of(with(
+                phi_config(),
+                serde_json::json!({"head_dim": head_dim}),
+            ));
+            assert_eq!(wide.architecture, Architecture::Phi);
+        }
     }
 
     // config.json of huggingface.co/microsoft at the commits phi-1 d4c0adcb065e84e00ca814e35cba3012ea9841ab,
@@ -3486,11 +3647,11 @@ mod tests {
             ),
             (
                 serde_json::json!({"head_dim": 15}),
-                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
-                serde_json::json!({"head_dim": 130}),
-                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                serde_json::json!({"head_dim": 258}),
+                "head_dim 258 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
                 serde_json::json!({"use_sliding_window": true}),
@@ -3530,5 +3691,165 @@ mod tests {
         assert_eq!(spec.architecture, Architecture::Llama);
         assert_eq!(spec.partial_rotary_factor, 1.0);
         assert!(!spec.parallel_residual);
+    }
+
+    fn gptj_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["GPTJForCausalLM"],
+            "activation_function": "gelu_new",
+            "layer_norm_epsilon": 1e-5,
+            "model_type": "gptj",
+            "n_embd": 4096,
+            "n_head": 16,
+            "n_inner": null,
+            "n_layer": 28,
+            "n_positions": 2048,
+            "rotary": true,
+            "rotary_dim": 64,
+            "scale_attn_weights": true,
+            "tie_word_embeddings": false,
+            "vocab_size": 50400
+        })
+    }
+
+    #[test]
+    fn gptj_spec_reads_keys_and_explicit_rotary_dim() {
+        let cfg = config(gptj_config());
+        let spec = family_spec(&cfg).expect("gptj spec");
+        assert_eq!(spec.architecture, Architecture::GptJ);
+        assert_eq!(spec.names, GPTJ_NAMES);
+        assert_eq!(spec.act, Act::GeluTanh);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(!spec.gated_mlp);
+        assert!(spec.parallel_residual);
+        assert_eq!(spec.rope_theta, GPTJ_ROPE_THETA);
+        assert_eq!(spec.rotary_dim(256), 64);
+        assert_eq!(spec.partial_rotary_factor, 0.25);
+        assert_eq!(spec.explicit_rotary_dim, Some(64));
+        assert_eq!(spec.rope, None);
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+
+        let small = spec_of(with(
+            gptj_config(),
+            serde_json::json!({
+                "n_embd": 40,
+                "n_head": 2,
+                "rotary_dim": 6
+            }),
+        ));
+        assert_eq!(small.rotary_dim(20), 6);
+        assert_eq!(small.partial_rotary_factor, 0.3);
+        assert_eq!(small.explicit_rotary_dim, Some(6));
+    }
+
+    #[test]
+    fn gptj_unsupported_options_are_refused_by_name() {
+        let small = serde_json::json!({
+            "model_type": "gptj",
+            "n_embd": 40,
+            "n_head": 2,
+            "n_inner": 64,
+            "n_layer": 2,
+            "n_positions": 128,
+            "rotary_dim": 6,
+            "vocab_size": 50400
+        });
+        let cases = [
+            (
+                with(gptj_config(), serde_json::json!({"rotary": false})),
+                "rotary false is not supported for gptj: GPT-J always applies RoPE",
+            ),
+            (
+                with(gptj_config(), serde_json::json!({"scale_attn_weights": false})),
+                "scale_attn_weights false is not supported for gptj: attention divides its scores by the square root of the head size",
+            ),
+            (
+                with(gptj_config(), serde_json::json!({"tie_word_embeddings": true})),
+                "tie_word_embeddings true is not supported for gptj: lm_head.weight and lm_head.bias must both be present",
+            ),
+            (
+                with(gptj_config(), serde_json::json!({"num_key_value_heads": 8})),
+                "num_key_value_heads 8 is not supported for gptj: every head has its own keys and values",
+            ),
+            (
+                with(gptj_config(), serde_json::json!({"head_dim": 128})),
+                "head_dim (128) * num_attention_heads (16) != hidden_size (4096); gptj has no separate head_dim",
+            ),
+            (
+                with(gptj_config(), serde_json::json!({"rope_theta": 50000.0})),
+                "rope_theta 50000 is not supported for gptj: its RoPE base is always 10000",
+            ),
+            (
+                with(
+                    gptj_config(),
+                    serde_json::json!({"rope_scaling": {"rope_theta": 50000.0}}),
+                ),
+                "rope_theta 50000 is not supported for gptj: its RoPE base is always 10000",
+            ),
+            (
+                with(
+                    gptj_config(),
+                    serde_json::json!({"rope_parameters": {"rope_theta": 20000.0}}),
+                ),
+                "rope_theta 20000 is not supported for gptj: its RoPE base is always 10000",
+            ),
+            (
+                with(
+                    gptj_config(),
+                    serde_json::json!({"rope_scaling": {"partial_rotary_factor": 0.5}}),
+                ),
+                "partial_rotary_factor in rope_scaling is not supported for gptj: rotary_dim sets the turned part for gptj",
+            ),
+            (
+                with(
+                    gptj_config(),
+                    serde_json::json!({"rope_parameters": {"partial_rotary_factor": 0.5}}),
+                ),
+                "partial_rotary_factor in rope_parameters is not supported for gptj: rotary_dim sets the turned part for gptj",
+            ),
+            (
+                with(gptj_config(), serde_json::json!({"layer_types": ["full_attention"]})),
+                "layer_types has 1 entries for 28 layers",
+            ),
+            (
+                with(
+                    with(gptj_config(), serde_json::json!({"n_layer": 2})),
+                    serde_json::json!({"layer_types": ["full_attention", "sliding_attention"]}),
+                ),
+                "layer 1 is \"sliding_attention\"; only full attention is supported",
+            ),
+            (
+                with(small.clone(), serde_json::json!({"rotary_dim": 0})),
+                "rotary_dim (0) is not supported for gptj: it must be positive, even and at most head_dim (20)",
+            ),
+            (
+                with(small.clone(), serde_json::json!({"rotary_dim": 5})),
+                "rotary_dim (5) is not supported for gptj: it must be positive, even and at most head_dim (20)",
+            ),
+            (
+                with(small, serde_json::json!({"rotary_dim": 22})),
+                "rotary_dim (22) is not supported for gptj: it must be positive, even and at most head_dim (20)",
+            ),
+            (
+                with(
+                    gptj_config(),
+                    serde_json::json!({
+                        "rope_parameters": {
+                            "rope_type": "llama3",
+                            "factor": 8.0,
+                            "low_freq_factor": 1.0,
+                            "high_freq_factor": 4.0
+                        }
+                    }),
+                ),
+                "rope scaling is not supported for gptj",
+            ),
+        ];
+        for (json, message) in cases {
+            let result = family_spec(&config(json));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
     }
 }

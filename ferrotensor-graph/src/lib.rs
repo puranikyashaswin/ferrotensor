@@ -682,7 +682,7 @@ pub struct Attention {
     pub o_proj: Linear,
     /// Number of query heads.
     pub n_heads: usize,
-    /// Dimension of each head (at most 128).
+    /// Dimension of each head (at most 256).
     pub head_dim: usize,
     /// Leading dimensions of each head rotated by RoPE (`head_dim` for full RoPE).
     pub rotary_dim: usize,

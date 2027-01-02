@@ -677,6 +677,15 @@ pub fn merge_adapter(
             )
             .into());
         }
+        Some("gptj") => {
+            return Err(format!(
+                "{}: merge does not support GPT-J checkpoints (gptj): their tensor names \
+                 (transformer.h.N.attn.*) differ from the model's internal names \
+                 (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
         Some("opt") => {
             return Err(format!(
                 "{}: merge does not support OPT checkpoints: their tensor names \
@@ -1333,6 +1342,40 @@ mod tests {
         let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
         assert!(err.contains("Phi"), "{err}");
         assert!(err.contains("phi"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_gptj_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_gptj_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gptj",
+                "hidden_size": 40,
+                "intermediate_size": 64,
+                "num_attention_heads": 2,
+                "num_hidden_layers": 2,
+                "rotary_dim": 4,
+                "vocab_size": 64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("GPT-J"), "{err}");
+        assert!(err.contains("gptj"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2303,6 +2303,60 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
             add("lm_head.bias", vec![common::VOCAB], 0.05);
         }
+        "gptj" => {
+            let cfg = json!({
+                "model_type": "gptj",
+                "n_embd": common::HIDDEN,
+                "n_head": common::HEADS,
+                "n_inner": common::FFN,
+                "n_layer": common::LAYERS,
+                "n_positions": 128,
+                "vocab_size": common::VOCAB,
+                "rotary": true,
+                "rotary_dim": head_dim.min(8),
+                "activation_function": "gelu_new",
+                "layer_norm_epsilon": 1e-5,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "transformer.wte.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("transformer.h.{l}");
+                add(&format!("{p}.ln_1.weight"), vec![common::HIDDEN], 0.0);
+                add(&format!("{p}.ln_1.bias"), vec![common::HIDDEN], -1.0);
+                for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    add(
+                        &format!("{p}.attn.{proj}.weight"),
+                        vec![common::HIDDEN, common::HIDDEN],
+                        0.2,
+                    );
+                }
+                add(
+                    &format!("{p}.mlp.fc_in.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.fc_in.bias"), vec![common::FFN], 0.05);
+                add(
+                    &format!("{p}.mlp.fc_out.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.fc_out.bias"), vec![common::HIDDEN], 0.05);
+            }
+            add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
+            add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
+            add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
+            add("lm_head.bias", vec![common::VOCAB], 0.05);
+            // Lower </s> and <|im_end|> so a reply does not end by chance.
+            let bias = &mut tensors.last_mut().expect("lm_head.bias").2;
+            bias[2] = -10.0;
+            bias[common::VOCAB - 1] = -10.0;
+        }
         "starcoder2" => {
             let cfg = json!({
                 "model_type": "starcoder2",
@@ -2389,9 +2443,9 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// `finetune`: mergeable families fold into `OUT/merged` and match base+adapter
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
-/// A family that `plan` does not model (`bloom`, `gpt_neo`, `gpt_neox`, `opt`,
-/// `phi`, `starcoder2`) is refused by `finetune` before it writes anything, and
-/// trains with `train`.
+/// A family that `plan` does not model (`bloom`, `gpt_neo`, `gpt_neox`, `gptj`,
+/// `opt`, `phi`, `starcoder2`) is refused by `finetune` before it writes
+/// anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
@@ -2401,6 +2455,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("gpt2", false),
         ("gpt_neo", false),
         ("gpt_neox", false),
+        ("gptj", false),
         ("granite", true),
         ("lfm2", true),
         ("llama", true),
@@ -2416,7 +2471,15 @@ fn every_supported_family_trains_merges_and_reloads() {
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
 
-    let unplanned = ["bloom", "gpt_neo", "gpt_neox", "opt", "phi", "starcoder2"];
+    let unplanned = [
+        "bloom",
+        "gpt_neo",
+        "gpt_neox",
+        "gptj",
+        "opt",
+        "phi",
+        "starcoder2",
+    ];
 
     for (family, merges) in cases {
         let model_dir = hub.path(&format!("model-{family}"));
@@ -2728,7 +2791,15 @@ fn q4_weights_leave_no_matrix_of_a_block_at_16_bits() {
 #[test]
 #[ignore = "needs a GPU"]
 fn serve_gives_every_plain_family_the_reply_of_generate() {
-    for family in ["bloom", "gpt_neo", "gpt_neox", "opt", "phi", "starcoder2"] {
+    for family in [
+        "bloom",
+        "gpt_neo",
+        "gpt_neox",
+        "gptj",
+        "opt",
+        "phi",
+        "starcoder2",
+    ] {
         let dir = common::TempDir::new(&format!("serve-{family}"));
         write_tiny_family(dir.path(), family);
         let greedy = [

@@ -12,6 +12,7 @@ use wgpu::Buffer;
 
 mod adamw_fused;
 mod attention;
+mod attention_256;
 mod coop;
 mod decode_matvec;
 mod decode_matvec_gen;
@@ -395,7 +396,7 @@ impl ComputeEngine {
                 module small_m small_m_max_bytes small_m_max_threads split_target
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal many_groups multirow multirow_mode decode_nk
-                decode_split kv_half embedding_half linear_attn qwen4_step
+                decode_split flash_attn_256 kv_half embedding_half linear_attn qwen4_step
                 q4_lanes q8 fused_decode muse_layer paged top_logits draft_conv delta_rows moe_picks qwen4_attn qwen4_idx
                 moe moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
                 stub_read stub_rw_a stub_rw_b fused_adamw_exact
@@ -748,6 +749,9 @@ pub struct ComputeEngine {
     /// The split decode attention kernels, compiled the first time a decode
     /// call of a shape routes to them.
     decode_split: decode_split::SplitCache,
+    /// Flash attention pipelines for `head_dim` in `129..=256`; the module is
+    /// made on the first dispatch with `head_dim > 128`.
+    flash_attn_256: OnceLock<attention_256::FlashAttn256Kernels>,
     /// The kernels that write and widen an f16 key-value cache, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     kv_half: std::sync::OnceLock<Option<kv_half::KvHalfKernels>>,
@@ -990,6 +994,7 @@ impl ComputeEngine {
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
             decode_split: Mutex::new(HashMap::new()),
+            flash_attn_256: OnceLock::new(),
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
             linear_attn: std::sync::OnceLock::new(),
@@ -1370,6 +1375,60 @@ mod shader_tests {
         let heap = super::ImmediateData::from_slice(&big);
         assert!(matches!(heap, super::ImmediateData::Heap(_)));
         assert_eq!(heap.as_slice(), big.as_slice());
+    }
+
+    /// The `<= 128` flash attention shaders appear byte for byte in
+    /// `shader_source()`, the 256-dim variant is not part of it, and
+    /// `immediate_params` rewrites only `var<uniform>` lines.
+    #[test]
+    fn flash_attention_128_source_unchanged_and_excludes_256() {
+        let fwd = include_str!("../shaders/flash_attention_v2.wgsl");
+        let bwd = include_str!("../shaders/flash_attention_v2_backward.wgsl");
+        let joined = format!("{fwd}\n{bwd}");
+        let combined = super::shader_source();
+        assert!(combined.contains(&joined));
+        assert!(!combined.contains(&super::attention_256::source()));
+        assert!(!combined.contains("const FA_MAX_D: u32 = 256u;"));
+        assert!(!combined.contains("const FAB_D4: u32 = 64u;"));
+        assert!(!combined.contains("fa_dec_q: array<vec4<f32>, 64>"));
+
+        let imm = super::immediate_params(&combined);
+        let mut imm_lines = imm.lines();
+        assert_eq!(
+            imm_lines.next(),
+            Some("var<immediate> ft_immediate_size: array<vec4<u32>, 5>;")
+        );
+        for (orig, got) in combined.lines().zip(imm_lines) {
+            if let Some(at) = orig.find("var<uniform>") {
+                assert_eq!(
+                    got,
+                    format!("var<immediate>{}", &orig[at + "var<uniform>".len()..])
+                );
+            } else {
+                assert_eq!(got, orig);
+            }
+        }
+        assert_eq!(imm.lines().count(), combined.lines().count() + 1);
+
+        let module = match naga::front::wgsl::parse_str(&combined) {
+            Ok(m) => m,
+            Err(e) => panic!("WGSL parse error:\n{}", e.emit_to_string(&combined)),
+        };
+        let entries: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for name in [
+            "flash_attention_v2_metal",
+            "flash_attention_decode",
+            "flash_bwd_dq",
+            "flash_bwd_dk_dv",
+            "flash_group_sum",
+        ] {
+            assert!(entries.contains(&name), "missing entry point {name}");
+        }
+        assert!(!entries.iter().any(|name| name.contains("256")));
     }
 }
 

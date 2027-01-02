@@ -1595,6 +1595,7 @@ mod tests {
         assert_eq!(Arch::of(Some("gpt_neox")), None);
         assert_eq!(Arch::of(Some("opt")), None);
         assert_eq!(Arch::of(Some("phi")), None);
+        assert_eq!(Arch::of(Some("gptj")), None);
         assert_eq!(Arch::of(Some("starcoder2")), None);
         assert_eq!(Arch::of(Some("gpt2")), None);
         assert_eq!(Arch::of(Some("llama")), Some(Arch::Llama));

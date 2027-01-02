@@ -64,7 +64,7 @@ use ferrotensor_backend::{
     ComputeEngine, ContextError, DType, KernelTiming, MemoryCategory, PendingReadback,
     UnifiedTensor, WgpuContext,
 };
-use ferrotensor_graph::family::{family_spec, FamilySpec};
+use ferrotensor_graph::family::{family_spec, Architecture, FamilySpec};
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{
     module_matches, BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection,
@@ -1601,6 +1601,16 @@ fn restore_adapter(base: &Loaded, model: &Lfm2Model, path: &Path) -> Result<usiz
     restore_checkpoint(base, model, &read_adapter(path)?, path)
 }
 
+/// Refuse a PEFT adapter directory for GPT-J, whose q/k rows are reordered at load.
+fn peft_order_refusal(path: &Path, architecture: Architecture) -> Option<String> {
+    (is_peft_adapter_dir(path) && architecture == Architecture::GptJ).then(|| {
+        format!(
+            "{}: a PEFT adapter cannot be loaded into a GPT-J model (gptj): Ferrotensor keeps the rows of q_proj and k_proj in another order than the adapter",
+            path.display()
+        )
+    })
+}
+
 /// Copy the tensors of `ckpt` (read from `path`) into the model.
 fn restore_checkpoint(
     base: &Loaded,
@@ -1608,6 +1618,9 @@ fn restore_checkpoint(
     ckpt: &LoraCheckpoint,
     path: &Path,
 ) -> Result<usize> {
+    if let Some(message) = peft_order_refusal(path, model.architecture()) {
+        return Err(message.into());
+    }
     ensure_not_empty(ckpt, path)?;
     let mut params = restorable_params(model, ckpt.metadata.as_ref())?;
     // A file of a shared head holds the table once, so a model with a head of
@@ -5212,6 +5225,20 @@ mod tests {
             )
         );
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn peft_order_refusal_names_gptj_and_skips_other_families() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-peft-gptj-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("adapter_config.json"), "{}").unwrap();
+        fs::write(dir.join("adapter_model.safetensors"), "").unwrap();
+        let message = peft_order_refusal(&dir, Architecture::GptJ).expect("PEFT GPT-J refusal");
+        assert!(message.contains("PEFT"), "{message}");
+        assert!(message.contains("gptj"), "{message}");
+        assert_eq!(peft_order_refusal(&dir, Architecture::Llama), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 

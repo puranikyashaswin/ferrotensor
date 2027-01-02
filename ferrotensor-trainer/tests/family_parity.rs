@@ -20,7 +20,10 @@
 //! layer, biases on all six block linears, a plain GELU-tanh MLP and a tied
 //! head) and Phi (single shared LayerNorm, parallel residuals, partial RoPE,
 //! `self_attn.dense`, biases on all six block linears and on `lm_head`, a
-//! plain GELU-new MLP and an untied head).
+//! plain GELU-new MLP and an untied head), and GPT-J (single shared LayerNorm,
+//! parallel residuals, partial RoPE over neighbouring pairs, no bias on
+//! attention, biases on `mlp.fc_in`, `mlp.fc_out` and `lm_head`, a plain
+//! GELU-new MLP and an untied head).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -42,12 +45,15 @@
 
 mod common;
 
-use common::{gpu, host, Gpu};
+use common::{gpu, host, pseudo_random, sorted_lora_params, Gpu, TempDir};
 use ferrotensor_autograd::{no_grad, AdamW};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
 use ferrotensor_graph::{FuseChoice, FusedMode, Linear};
 use ferrotensor_loader::{ModelLoader, WeightsContext};
+use ferrotensor_trainer::checkpoint::{
+    apply_checkpoint, load_lora_checkpoint, save_lora_checkpoint, LoraMetadata,
+};
 use ferrotensor_trainer::{masked_cross_entropy, supervised_head_loss, Trainer};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
@@ -107,6 +113,17 @@ const GPT_NEOX_LINEARS: &[&str] = &[
     "self_attn.dense",
     "mlp.dense_h_to_4h",
     "mlp.dense_4h_to_h",
+];
+
+/// GPT-J names its attention output projection `out_proj` and its plain MLP
+/// projections `fc_in` and `fc_out`.
+const GPTJ_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.out_proj",
+    "mlp.fc_in",
+    "mlp.fc_out",
 ];
 
 /// BLOOM names its attention output projection `dense` and its plain MLP
@@ -471,6 +488,22 @@ const GPT_NEOX_SEQUENTIAL: Family = Family {
     name: "gpt_neox_sequential",
     control: enable_parallel_residual,
     ..GPT_NEOX
+};
+
+/// GPT-J: single shared LayerNorm with bias, parallel residuals, partial RoPE
+/// (`rotary_dim = 8` of `head_dim = 20`), no bias in attention, biases on
+/// `fc_in` and `fc_out`, a plain GELU-new MLP and an untied `lm_head` with a
+/// bias. The control drops `lm_head.bias`.
+const GPTJ: Family = Family {
+    name: "gptj",
+    linears: GPTJ_LINEARS,
+    lora_targets: &["q_proj", "k_proj", "v_proj", "out_proj", "fc_in", "fc_out"],
+    vocab: 96,
+    biased: &["fc_in", "fc_out"],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_lm_head_bias,
+    unread: &[],
 };
 
 /// BLOOM: LayerNorm with bias (including `word_embeddings_layernorm`), ALiBi
@@ -964,6 +997,7 @@ family!(smollm3, SMOLLM3);
 family!(gpt2, GPT2);
 family!(gpt_neo, GPT_NEO);
 family!(gpt_neox, GPT_NEOX);
+family!(gptj, GPTJ);
 family!(gpt_neox_sequential, GPT_NEOX_SEQUENTIAL);
 family!(bloom, BLOOM);
 family!(bloom_six_heads, BLOOM_SIX_HEADS);
@@ -1786,4 +1820,282 @@ fn phi_takes_no_fused_projections_or_fused_decode_path() {
         decoded
     });
     assert_close(&decoded, expected, REFERENCE_TOL, "Phi cached decoding");
+}
+
+/// GPT-J has partial RoPE (`rotary_dim = 8` of `head_dim = 20`), a single
+/// shared LayerNorm with parallel residuals, no bias in attention, and no gate
+/// projection, so neither `enable_fused_projections` nor `enable_fused_decode`
+/// builds any group: forcing the fused mode builds none, the training forward
+/// still matches transformers, and cached decoding without a gradient still
+/// matches.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gptj_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(GPTJ.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    assert!(model.lm_head.bias.is_some(), "GPT-J must load lm_head.bias");
+    for layer in &model.layers {
+        assert!(layer.ffn_norm.is_none(), "GPT-J has no ffn_norm");
+        assert!(layer.parallel_residual, "GPT-J uses parallel residuals");
+        let Lfm2LayerOp::Attention(attn) = &layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert_eq!(attn.head_dim, 20, "GPT-J head_dim");
+        assert_eq!(attn.rotary_dim, 8, "GPT-J rotary_dim");
+    }
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "GPT-J has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "GPT-J training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "GPT-J has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "GPT-J cached decoding");
+}
+
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gptj_quantized_weights_keep_the_row_order() {
+    let Some(fixture) = Fixture::load(GPTJ.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let base = gptj_build(&fixture, &gpu, None, false);
+    let group = ferrotensor_backend::q4::Q4Group::new(32).expect("group size");
+    for bits in [GptjBits::Q8, GptjBits::Q4(group)] {
+        gptj_check_quantized_weights(&fixture, &gpu, &base, bits);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GptjBits {
+    Q8,
+    Q4(ferrotensor_backend::q4::Q4Group),
+}
+
+fn gptj_check_quantized_weights(fixture: &Fixture, gpu: &Gpu, base: &Lfm2Model, bits: GptjBits) {
+    let model = {
+        let weights = fixture.weights();
+        let config =
+            ModelLoader::load_config(fixture.dir.join("model/config.json")).expect("config");
+        let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
+        match bits {
+            GptjBits::Q8 => builder
+                .with_q8_weights(true)
+                .build()
+                .expect("build q8 GPT-J"),
+            GptjBits::Q4(group) => builder
+                .with_q4_selection(ferrotensor_graph::model_builder::Q4Selection {
+                    modules: vec!["layers".to_string()],
+                    skip: Vec::new(),
+                    group,
+                })
+                .build()
+                .expect("build q4 GPT-J"),
+        }
+    };
+    let (dtype, half_step) = match bits {
+        GptjBits::Q8 => (ferrotensor_backend::DType::Q8, 0.5 / 127.0 / 2.0),
+        GptjBits::Q4(_) => (ferrotensor_backend::DType::Q4, 1.0 / 15.0 / 2.0),
+    };
+    let limit = half_step + 1e-6;
+    assert_eq!(model.layers.len(), base.layers.len(), "layer count");
+    let mut worst = 0.0f32;
+    let mut swapped_worst = 0.0f32;
+    for (layer, (model_layer, base_layer)) in model.layers.iter().zip(&base.layers).enumerate() {
+        let (Lfm2LayerOp::Attention(model_attn), Lfm2LayerOp::Attention(base_attn)) =
+            (&model_layer.op, &base_layer.op)
+        else {
+            panic!("every layer should be attention");
+        };
+        for (name, quantized, plain) in [
+            ("q_proj", &model_attn.q_proj, &base_attn.q_proj),
+            ("k_proj", &model_attn.k_proj, &base_attn.k_proj),
+        ] {
+            assert_eq!(
+                quantized.weight.data.dtype, dtype,
+                "{name} of layer {layer}"
+            );
+            let shape = &plain.weight.data.shape;
+            let [k, n] = shape[..] else {
+                panic!("{name} of layer {layer} is not 2-D");
+            };
+            assert!(n >= 3, "{name} of layer {layer} has {n} outputs");
+            let expected =
+                pollster::block_on(plain.weight.data.to_vec(&gpu.ctx)).expect("readback");
+            let words: Vec<u32> = pollster::block_on(quantized.weight.data.to_vec(&gpu.ctx))
+                .expect("readback")
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let got = match bits {
+                GptjBits::Q8 => ferrotensor_backend::q8::dequantize(&words, k, n),
+                GptjBits::Q4(group) => ferrotensor_backend::q4::dequantize(&words, k, n, group),
+            };
+            assert_eq!(got.len(), expected.len(), "{name} of layer {layer}");
+            for input in 0..k {
+                for output in 0..n {
+                    let index = input * n + output;
+                    let swapped_output = if output == 1 {
+                        2
+                    } else if output == 2 {
+                        1
+                    } else {
+                        output
+                    };
+                    let swapped = input * n + swapped_output;
+                    worst = worst.max((got[index] - expected[index]).abs());
+                    swapped_worst = swapped_worst.max((got[index] - expected[swapped]).abs());
+                }
+            }
+        }
+    }
+    assert!(
+        worst <= limit,
+        "GPT-J {dtype:?} weights differ from the 32-bit weights by {worst}, limit {limit}"
+    );
+    assert!(
+        swapped_worst > limit,
+        "GPT-J {dtype:?} swapped-output check is only {swapped_worst}, limit {limit}"
+    );
+}
+
+fn gptj_build(
+    fixture: &Fixture,
+    gpu: &Gpu,
+    lora: Option<LoRaConfig>,
+    trainable_base: bool,
+) -> Lfm2Model {
+    let config = ModelLoader::load_config(fixture.dir.join("model/config.json")).expect("config");
+    let mut weights = WeightsContext::new();
+    weights
+        .load_model_dir(fixture.dir.join("model"))
+        .expect("weights");
+    let mut builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .with_trainable_base(trainable_base);
+    if let Some(lora) = lora {
+        builder = builder.with_lora(lora);
+    }
+    builder.build().expect("build")
+}
+
+fn gptj_logits(gpu: &Gpu, model: &Lfm2Model, ids: &[u32]) -> Vec<f32> {
+    host(gpu, &model.forward(&gpu.engine, ids, 0, None, None))
+}
+
+fn gptj_set_lora_b(gpu: &Gpu, model: &Lfm2Model) {
+    let (names, params) = sorted_lora_params(model);
+    for (index, (name, tensor)) in names.iter().zip(&params).enumerate() {
+        if !name.ends_with("lora_B.weight") {
+            continue;
+        }
+        let count = tensor.data.shape.iter().product();
+        let values = pseudo_random(count, 900 + index as u64, 0.1);
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        tensor.data.write_data(&gpu.ctx, &bytes);
+    }
+}
+
+/// GPT-J reorders the rows of `q_proj` and `k_proj` when it loads them. A
+/// saved weight or adapter is already in that order, so loading it must not
+/// reorder it again.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gptj_saved_weights_are_not_reordered_twice() {
+    let Some(fixture) = Fixture::load(GPTJ.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let ids = &fixture.case.ids;
+    let (_, expected) = fixture.expected("logits");
+    let dir = TempDir::new("gptj-roundtrip");
+
+    // Trained base weights: the saved model round-trips to the fixture logits.
+    let trained = gptj_build(&fixture, &gpu, None, true);
+    let path = dir.path().join("trained_weights.safetensors");
+    let meta = LoraMetadata::trained_weights("full");
+    let named = trained.named_params();
+    pollster::block_on(save_lora_checkpoint(&gpu.ctx, &path, &named, Some(&meta)))
+        .expect("save trained weights");
+    let file = load_lora_checkpoint(&path).expect("load trained weights");
+    let fresh = gptj_build(&fixture, &gpu, None, false);
+    for layer in &fresh.layers {
+        let Lfm2LayerOp::Attention(attn) = &layer.op else {
+            panic!("every layer should be attention");
+        };
+        for linear in [&attn.q_proj, &attn.k_proj] {
+            let count: usize = linear.weight.data.shape.iter().product();
+            let zeros = vec![0u8; count * 4];
+            linear.weight.data.write_data(&gpu.ctx, &zeros);
+        }
+    }
+    apply_checkpoint(&gpu.ctx, &file, &fresh.named_params()).expect("apply trained weights");
+    let restored = gptj_logits(&gpu, &fresh, ids);
+    assert!(
+        max_abs_diff(&restored, expected) <= REFERENCE_TOL,
+        "GPT-J trained weights roundtrip: max abs diff {}",
+        max_abs_diff(&restored, expected)
+    );
+
+    // LoRA: a non-zero adapter survives a save and load without a second
+    // reorder of q_proj and k_proj.
+    let lora = || LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj"].map(String::from).to_vec(),
+    };
+    let model = gptj_build(&fixture, &gpu, Some(lora()), false);
+    gptj_set_lora_b(&gpu, &model);
+    let before = gptj_logits(&gpu, &model, ids);
+    let path = dir.path().join("lora.safetensors");
+    pollster::block_on(save_lora_checkpoint(
+        &gpu.ctx,
+        &path,
+        &model.named_lora_params(),
+        None,
+    ))
+    .expect("save LoRA");
+    let file = load_lora_checkpoint(&path).expect("load LoRA");
+    let fresh = gptj_build(&fixture, &gpu, Some(lora()), false);
+    apply_checkpoint(&gpu.ctx, &file, &fresh.named_lora_params()).expect("apply LoRA");
+    fresh.refresh_lora_mirrors(&gpu.engine).expect("mirrors");
+    let after = gptj_logits(&gpu, &fresh, ids);
+    assert_close(&after, &before, 1e-5, "GPT-J LoRA roundtrip");
+    assert!(
+        max_abs_diff(&before, expected) > 0.05,
+        "GPT-J LoRA adapter barely changed the logits"
+    );
+    assert!(
+        max_abs_diff(&after, expected) > 0.05,
+        "GPT-J LoRA adapter barely changed the logits"
+    );
 }

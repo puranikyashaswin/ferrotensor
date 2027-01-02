@@ -1133,6 +1133,7 @@ pub(crate) fn load_validated_checkpoint(
         Architecture::Bloom
             | Architecture::GptNeo
             | Architecture::GptNeoX
+            | Architecture::GptJ
             | Architecture::Opt
             | Architecture::Phi
             | Architecture::Starcoder2
@@ -1141,6 +1142,7 @@ pub(crate) fn load_validated_checkpoint(
             Architecture::Bloom => "bloom",
             Architecture::GptNeo => "gpt_neo",
             Architecture::GptNeoX => "gpt_neox",
+            Architecture::GptJ => "gptj",
             Architecture::Opt => "opt",
             Architecture::Phi => "phi",
             _ => "starcoder2",

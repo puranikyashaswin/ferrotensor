@@ -371,7 +371,7 @@ pub struct PretrainArgs {
     #[arg(long, default_value_t = 128)]
     hidden: usize,
     /// Attention heads. The head size --hidden / --heads must be even (RoPE)
-    /// and at most 128 (the attention kernel).
+    /// and at most 256 (the attention kernel).
     #[arg(long, default_value_t = 4)]
     heads: usize,
     /// Width of the MLP hidden layer [default: 4 x --hidden].
@@ -546,7 +546,7 @@ impl From<&LlamaSize> for ShapeSummary {
 }
 
 /// Head size of the model `--params` builds; the attention kernel allows up to
-/// 128 and RoPE needs an even one.
+/// 256 and RoPE needs an even one.
 const PARAMS_HEAD_SIZE: usize = 64;
 /// The smallest and the largest `--params`.
 const PARAMS_RANGE: std::ops::RangeInclusive<usize> = 1_000_000..=2_000_000_000;
@@ -943,7 +943,7 @@ pub(crate) fn training_floor_bytes(
 }
 
 /// Whether `hidden` split into `heads` heads gives a head size that RoPE
-/// (even) and the attention kernel (at most 128) accept.
+/// (even) and the attention kernel (at most 256) accept.
 fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
     if !hidden.is_multiple_of(heads) {
         return Err(unmet(format!(
@@ -951,9 +951,9 @@ fn check_head_size(hidden: usize, heads: usize) -> Result<()> {
         )));
     }
     let head_size = hidden / heads;
-    if !head_size.is_multiple_of(2) || head_size > 128 {
+    if !head_size.is_multiple_of(2) || head_size > 256 {
         return Err(unmet(format!(
-            "the head size --hidden / --heads is {head_size}; RoPE needs it even and the attention kernel at most 128"
+            "the head size --hidden / --heads is {head_size}; RoPE needs it even and the attention kernel at most 256"
         )));
     }
     Ok(())
@@ -3125,5 +3125,15 @@ mod tests {
         assert_eq!(read_ids(&args.out.join("tokens.bin")), tokens);
         assert_eq!(fs::read(args.out.join(LOSS_MASK_FILE)).expect("mask"), mask);
         fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn check_head_size_accepts_up_to_256() {
+        for (hidden, heads) in [(128, 1), (264, 2), (384, 2), (256, 1)] {
+            assert!(check_head_size(hidden, heads).is_ok(), "{hidden} / {heads}");
+        }
+        assert!(check_head_size(258, 1).is_err());
+        assert!(check_head_size(130, 2).is_err());
+        assert!(check_head_size(131, 1).is_err());
     }
 }

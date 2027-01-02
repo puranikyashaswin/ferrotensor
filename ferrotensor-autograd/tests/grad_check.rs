@@ -204,6 +204,94 @@ fn cases() -> Vec<Case> {
                 )
             },
         ),
+        case(
+            "flash_attention_128_control",
+            vec![
+                input(&[1, 3, 2, 128], 32),
+                input(&[1, 3, 1, 128], 33),
+                input(&[1, 3, 1, 128], 34),
+            ],
+            |x, e| {
+                Tensor::flash_attention_windowed_scaled(
+                    &x[0],
+                    &x[1],
+                    &x[2],
+                    None,
+                    (true, 0, None),
+                    0.0,
+                    0,
+                    e,
+                )
+            },
+        ),
+        case(
+            "flash_attention_132_window_gqa",
+            vec![
+                input(&[1, 5, 2, 132], 35),
+                input(&[1, 5, 1, 132], 36),
+                input(&[1, 5, 1, 132], 37),
+            ],
+            |x, e| {
+                Tensor::flash_attention_windowed_scaled(
+                    &x[0],
+                    &x[1],
+                    &x[2],
+                    None,
+                    (true, 3, None),
+                    0.0,
+                    0,
+                    e,
+                )
+            },
+        ),
+        case(
+            "flash_attention_192_mask_noncausal",
+            vec![
+                input(&[1, 3, 2, 192], 38),
+                input(&[1, 3, 2, 192], 39),
+                input(&[1, 3, 2, 192], 40),
+            ],
+            |x, e| {
+                let mask_values: Vec<f32> = (0..9)
+                    .map(|i| if (i / 3 + i % 3) % 3 == 0 { -1e4 } else { 0.0 })
+                    .collect();
+                let ctx = x[0].ctx.clone();
+                let mask = Tensor::new(
+                    ctx.clone(),
+                    UnifiedTensor::new(&ctx, &mask_values, &[1, 1, 3, 3]),
+                );
+                Tensor::flash_attention_windowed_scaled(
+                    &x[0],
+                    &x[1],
+                    &x[2],
+                    Some(&mask),
+                    (false, 0, None),
+                    0.0,
+                    0,
+                    e,
+                )
+            },
+        ),
+        case(
+            "flash_attention_256_scaled_gqa",
+            vec![
+                input(&[1, 3, 2, 256], 41),
+                input(&[1, 3, 1, 256], 42),
+                input(&[1, 3, 1, 256], 43),
+            ],
+            |x, e| {
+                Tensor::flash_attention_windowed_scaled(
+                    &x[0],
+                    &x[1],
+                    &x[2],
+                    None,
+                    (true, 0, Some(1.0 / 16.0)),
+                    0.0,
+                    0,
+                    e,
+                )
+            },
+        ),
         case("checkpoint", vec![input(&[6], 15)], |x, e| {
             checkpoint_single(
                 x[0].clone(),
@@ -280,7 +368,15 @@ fn gpu_gradients_match_finite_differences() {
         let w = values(n_out, 99, false);
         let grads = analytic(&ctx, &engine, &case, &w, false);
         for (i, (data, shape)) in case.inputs.iter().enumerate() {
+            let wide_dim =
+                (case.name.starts_with("flash_attention_") && shape.len() == 4 && shape[3] > 128)
+                    .then(|| shape[3]);
+            let (mut base_failed, mut tail_failed, mut tail_nonzero) = (false, false, false);
             for (j, &got) in grads[i].iter().enumerate().take(data.len()) {
+                let in_tail = wide_dim.is_some_and(|d| j % d >= 128);
+                if (in_tail && tail_failed) || (!in_tail && base_failed) {
+                    continue;
+                }
                 let eval = |delta: f32| {
                     let mut inputs = case.inputs.clone();
                     inputs[i].0[j] += delta;
@@ -288,13 +384,33 @@ fn gpu_gradients_match_finite_differences() {
                 };
                 let numeric = (eval(h) - eval(-h)) / (2.0 * h as f64);
                 let got = got as f64;
-                if (got - numeric).abs() > 5e-3 + 2e-2 * numeric.abs() {
-                    failures.push(format!(
-                        "{} input {i} {shape:?}[{j}]: analytic {got:.5} vs numeric {numeric:.5}",
-                        case.name
-                    ));
-                    break;
+                if in_tail && (got != 0.0 || numeric != 0.0) {
+                    tail_nonzero = true;
                 }
+                if (got - numeric).abs() > 5e-3 + 2e-2 * numeric.abs() {
+                    if let Some(d) = wide_dim.filter(|_| in_tail) {
+                        failures.push(format!(
+                            "{} dims 128..{d} input {i} {shape:?}[{j}]: analytic {got:.5} vs numeric {numeric:.5}",
+                            case.name
+                        ));
+                        tail_failed = true;
+                    } else {
+                        failures.push(format!(
+                            "{} input {i} {shape:?}[{j}]: analytic {got:.5} vs numeric {numeric:.5}",
+                            case.name
+                        ));
+                        base_failed = true;
+                    }
+                    if wide_dim.is_none() || (base_failed && tail_failed) {
+                        break;
+                    }
+                }
+            }
+            if let Some(d) = wide_dim.filter(|_| !tail_nonzero) {
+                failures.push(format!(
+                    "{} dims 128..{d} input {i} {shape:?}: all gradients are zero",
+                    case.name
+                ));
             }
         }
     }

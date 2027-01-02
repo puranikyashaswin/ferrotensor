@@ -953,14 +953,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let rope = spec.positions == Positions::Rope;
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(if rope {
                 format!(
-                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
                 )
             } else {
                 format!(
-                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 256)"
                 )
             }));
         }
@@ -990,11 +990,33 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .map_err(|e| BuildError::Other(e.to_string()))?;
 
         let [q_proj, k_proj, v_proj] = if self.has(&format!("{prefix}.{q_name}.weight"))? {
-            [
-                self.build_linear(&format!("{prefix}.{q_name}"), q_name, seed)?,
-                self.build_linear(&format!("{prefix}.{k_name}"), k_name, seed)?,
-                self.build_linear(&format!("{prefix}.{v_name}"), v_name, seed)?,
-            ]
+            if spec.architecture == Architecture::GptJ {
+                [
+                    self.build_rope_halves_linear(
+                        &format!("{prefix}.{q_name}"),
+                        q_name,
+                        n_heads,
+                        head_dim,
+                        rotary_dim,
+                        seed,
+                    )?,
+                    self.build_rope_halves_linear(
+                        &format!("{prefix}.{k_name}"),
+                        k_name,
+                        n_heads,
+                        head_dim,
+                        rotary_dim,
+                        seed,
+                    )?,
+                    self.build_linear(&format!("{prefix}.{v_name}"), v_name, seed)?,
+                ]
+            } else {
+                [
+                    self.build_linear(&format!("{prefix}.{q_name}"), q_name, seed)?,
+                    self.build_linear(&format!("{prefix}.{k_name}"), k_name, seed)?,
+                    self.build_linear(&format!("{prefix}.{v_name}"), v_name, seed)?,
+                ]
+            }
         } else if self.has(&format!("{prefix}.qkv_proj.weight"))? {
             self.build_fused_qkv(
                 prefix,
@@ -1044,6 +1066,32 @@ impl<'a> Lfm2ModelBuilder<'a> {
             alibi: None,
             fused: FusedSlot::default(),
         })
+    }
+
+    /// Builds a GPT-J `q_proj` or `k_proj` from a row-major
+    /// `[n_heads * head_dim, hidden]` weight, moving each head's rotated rows
+    /// from the interleaved order to the halves order of the RoPE kernels.
+    fn build_rope_halves_linear(
+        &self,
+        prefix: &str,
+        module_name: &str,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        seed: u64,
+    ) -> Result<Linear> {
+        self.reject_pre_quantized(prefix)?;
+        let weight_name = format!("{prefix}.weight");
+        let (data, shape) = self.read(&weight_name)?;
+        let rows = n_heads * head_dim;
+        let cols = self.config.hidden_size;
+        if shape != [rows, cols] {
+            return Err(BuildError::Other(format!(
+                "{weight_name} has shape {shape:?}, expected [{rows}, {cols}]"
+            )));
+        }
+        let data = rope_halves_rows(&data, n_heads, head_dim, rotary_dim, cols);
+        self.build_linear_from_rows(&weight_name, &data, rows, cols, None, module_name, seed)
     }
 
     /// A projection of a GPT-2 block from a weight already read as
@@ -1108,9 +1156,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let head_dim = hidden / n_heads;
-        if head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 256)"
             )));
         }
 
@@ -1235,14 +1283,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let head_dim = self.config.head_dim.unwrap_or(hidden / n_heads);
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(if rope {
                 format!(
-                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
                 )
             } else {
                 format!(
-                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 256)"
                 )
             }));
         }
@@ -1465,6 +1513,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "embed_in.weight",
                 "no GPT-NeoX token embedding (gpt_neox.embed_in.weight or embed_in.weight)",
             ),
+            Architecture::GptJ => self.optional_prefix(
+                "transformer.",
+                "wte.weight",
+                "no GPT-J token embedding (transformer.wte.weight or wte.weight)",
+            ),
             Architecture::Opt => self.optional_prefix(
                 "model.",
                 "decoder.embed_tokens.weight",
@@ -1515,6 +1568,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let prefix = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
         if spec.architecture == Architecture::Phi {
             check_phi_biases(self.weights, names, &prefix)?;
+        }
+        if spec.architecture == Architecture::GptJ {
+            check_gptj_biases(self.weights, names, &prefix)?;
         }
         if spec.architecture == Architecture::Starcoder2 {
             check_starcoder2_biases(
@@ -1640,7 +1696,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let ckpt_prefix = self.family_prefix(arch)?;
         let embed_name = match arch {
             Architecture::Bloom => format!("{ckpt_prefix}word_embeddings"),
-            Architecture::Gpt2 | Architecture::GptNeo => format!("{ckpt_prefix}wte"),
+            Architecture::Gpt2 | Architecture::GptNeo | Architecture::GptJ => {
+                format!("{ckpt_prefix}wte")
+            }
             Architecture::GptNeoX => format!("{ckpt_prefix}embed_in"),
             Architecture::Opt => format!("{ckpt_prefix}decoder.embed_tokens"),
             Architecture::Llama
@@ -1685,6 +1743,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 Architecture::Llama
                 | Architecture::Lfm2
                 | Architecture::GptNeo
+                | Architecture::GptJ
                 | Architecture::Opt
                 | Architecture::Phi
                 | Architecture::Starcoder2 => self.build_layer(&spec, ckpt_prefix, i)?,
@@ -1750,6 +1809,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
             if !self.has("lm_head.bias")? {
                 return Err(BuildError::Other(
                     "Phi checkpoint is missing lm_head.bias".into(),
+                ));
+            }
+            self.build_linear("lm_head", "lm_head", 0)?
+        } else if arch == Architecture::GptJ {
+            if !self.has("lm_head.weight")? {
+                return Err(BuildError::Other(
+                    "GPT-J checkpoint is missing lm_head.weight".into(),
+                ));
+            }
+            if !self.has("lm_head.bias")? {
+                return Err(BuildError::Other(
+                    "GPT-J checkpoint is missing lm_head.bias".into(),
                 ));
             }
             self.build_linear("lm_head", "lm_head", 0)?
@@ -1859,6 +1930,54 @@ fn check_phi_biases(
     Ok(())
 }
 
+/// Checks that the four GPT-J attention projections carry no `.bias` and that
+/// `fc_in` and `fc_out` carry `.bias`.
+fn check_gptj_biases(
+    weights: &WeightsContext,
+    names: &crate::family::Names,
+    prefix: &str,
+) -> Result<()> {
+    let attn_prefix = format!("{prefix}.{}", names.attn);
+    let mlp_prefix = format!("{prefix}.{}", names.mlp);
+    let [q_name, k_name, v_name, o_name] = names.attn_proj;
+    let [_, up_name, down_name] = names.mlp_proj;
+    for proj in [
+        format!("{attn_prefix}.{q_name}"),
+        format!("{attn_prefix}.{k_name}"),
+        format!("{attn_prefix}.{v_name}"),
+        format!("{attn_prefix}.{o_name}"),
+    ] {
+        let bias_name = format!("{proj}.bias");
+        let has_bias = weights
+            .get_tensor_info(&bias_name)
+            .map(|meta| meta.is_some())
+            .map_err(|e| {
+                BuildError::Other(format!("cannot read {bias_name} from the checkpoint: {e}"))
+            })?;
+        if has_bias {
+            return Err(BuildError::Other(format!(
+                "{bias_name} is present but GPT-J attention projections have no bias"
+            )));
+        }
+    }
+    for proj in [
+        format!("{mlp_prefix}.{up_name}"),
+        format!("{mlp_prefix}.{down_name}"),
+    ] {
+        let bias_name = format!("{proj}.bias");
+        let has_bias = weights
+            .get_tensor_info(&bias_name)
+            .map(|meta| meta.is_some())
+            .map_err(|e| {
+                BuildError::Other(format!("cannot read {bias_name} from the checkpoint: {e}"))
+            })?;
+        if !has_bias {
+            return Err(BuildError::Other(format!("{bias_name} is missing")));
+        }
+    }
+    Ok(())
+}
+
 /// Checks that the six StarCoder2 block projections carry `.bias` if and only
 /// if `use_bias` is true.
 fn check_starcoder2_biases(
@@ -1944,6 +2063,40 @@ fn split_head_interleaved_qkv(
     parts
 }
 
+/// Moves the rotated rows of each GPT-J head from the interleaved order of the
+/// checkpoint `(x[2i], x[2i + 1])` to the halves order the RoPE kernels turn
+/// `(x[i], x[i + rotary_dim / 2])`. GPT-J turns neighbouring values, and the
+/// scores are the same when q and k are put in the same order. Weights and
+/// adapters that this crate saves are in the new order, so a writer of Hugging
+/// Face files must undo it.
+fn rope_halves_rows(
+    data: &[f32],
+    n_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    cols: usize,
+) -> Vec<f32> {
+    debug_assert_eq!(data.len(), n_heads * head_dim * cols);
+    let head_elems = head_dim * cols;
+    let mut out = Vec::with_capacity(n_heads * head_elems);
+    if head_elems == 0 {
+        return out;
+    }
+    for head in data.chunks_exact(head_elems) {
+        for row in 0..head_dim {
+            let src = if row < rotary_dim / 2 {
+                2 * row
+            } else if row < rotary_dim {
+                2 * (row - rotary_dim / 2) + 1
+            } else {
+                row
+            };
+            out.extend_from_slice(&head[src * cols..(src + 1) * cols]);
+        }
+    }
+    out
+}
+
 /// Load the model in `model_path` (`config.json` plus safetensors).
 pub fn load_lfm2_model(
     model_path: &str,
@@ -2013,8 +2166,8 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        lora_seed, lora_target_matches, module_matches, split_columns, split_head_interleaved_qkv,
-        stored_layers, Q4Group, Q4Selection,
+        lora_seed, lora_target_matches, module_matches, rope_halves_rows, split_columns,
+        split_head_interleaved_qkv, stored_layers, Q4Group, Q4Selection,
     };
 
     #[test]
@@ -2172,6 +2325,29 @@ mod tests {
         assert_eq!(qb, vec![100.0, 101.0, 106.0, 107.0]);
         assert_eq!(kb, vec![102.0, 103.0, 108.0, 109.0]);
         assert_eq!(vb, vec![104.0, 105.0, 110.0, 111.0]);
+    }
+
+    #[test]
+    fn rope_halves_rows_moves_rotated_rows_and_keeps_the_rest() {
+        let data: Vec<f32> = (0..24).map(|i| i as f32).collect();
+        let out = rope_halves_rows(&data, 2, 6, 4, 2);
+        assert_eq!(
+            out,
+            vec![
+                // Head 0: rows 0, 2, 1, 3, then 4, 5 unchanged.
+                0.0, 1.0, 4.0, 5.0, 2.0, 3.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0,
+                // Head 1: rows 6, 8, 7, 9, then 10, 11 unchanged.
+                12.0, 13.0, 16.0, 17.0, 14.0, 15.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
+            ]
+        );
+        let all = rope_halves_rows(&data, 2, 6, 6, 2);
+        assert_eq!(
+            all,
+            vec![
+                0.0, 1.0, 4.0, 5.0, 8.0, 9.0, 2.0, 3.0, 6.0, 7.0, 10.0, 11.0, 12.0, 13.0, 16.0,
+                17.0, 20.0, 21.0, 14.0, 15.0, 18.0, 19.0, 22.0, 23.0,
+            ]
+        );
     }
 
     #[test]
@@ -2528,6 +2704,97 @@ mod tests {
             );
             drop(weights);
         }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gptj_bias_check_enforces_required_and_forbidden_biases() {
+        use super::{check_gptj_biases, BuildError};
+        use crate::family::GPTJ_NAMES;
+        use ferrotensor_loader::WeightsContext;
+        use safetensors::tensor::TensorView;
+        use safetensors::Dtype;
+        use std::collections::HashMap;
+
+        let mlp_biases = [
+            "model.layers.0.mlp.fc_in.bias",
+            "model.layers.0.mlp.fc_out.bias",
+        ];
+        let attn_biases = [
+            "model.layers.0.attn.q_proj.bias",
+            "model.layers.0.attn.k_proj.bias",
+            "model.layers.0.attn.v_proj.bias",
+            "model.layers.0.attn.out_proj.bias",
+        ];
+        let zero = 0.0f32.to_le_bytes();
+        let path = std::env::temp_dir().join(format!(
+            "ferrotensor-gptj-bias-check-{}.safetensors",
+            std::process::id()
+        ));
+        let load = |names: &[&str]| -> WeightsContext {
+            let views: HashMap<String, TensorView<'_>> = names
+                .iter()
+                .map(|&name| {
+                    (
+                        name.to_string(),
+                        TensorView::new(Dtype::F32, vec![1], &zero).expect("view"),
+                    )
+                })
+                .collect();
+            let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+            std::fs::write(&path, data).expect("write");
+            let mut weights = WeightsContext::new();
+            weights.load_file(&path).expect("load");
+            weights
+        };
+
+        let all = load(&mlp_biases);
+        assert_eq!(
+            check_gptj_biases(&all, &GPTJ_NAMES, "model.layers.0"),
+            Ok(())
+        );
+        drop(all);
+
+        for &target in &mlp_biases {
+            let without: Vec<&str> = mlp_biases
+                .iter()
+                .copied()
+                .filter(|&n| n != target)
+                .collect();
+            let weights = load(&without);
+            assert_eq!(
+                check_gptj_biases(&weights, &GPTJ_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!("{target} is missing"))),
+                "{target}"
+            );
+            drop(weights);
+        }
+
+        for &extra in &attn_biases {
+            let mut with_extra = mlp_biases.to_vec();
+            with_extra.push(extra);
+            let weights = load(&with_extra);
+            assert_eq!(
+                check_gptj_biases(&weights, &GPTJ_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{extra} is present but GPT-J attention projections have no bias"
+                ))),
+                "{extra}"
+            );
+            drop(weights);
+        }
+
+        // h.N.attn.bias and masked_bias are causal masks: neither read nor refused.
+        let mut with_masks = mlp_biases.to_vec();
+        with_masks.push("model.layers.0.attn.bias");
+        with_masks.push("model.layers.0.attn.masked_bias");
+        let weights = load(&with_masks);
+        assert_eq!(
+            check_gptj_biases(&weights, &GPTJ_NAMES, "model.layers.0"),
+            Ok(())
+        );
+        drop(weights);
 
         let _ = std::fs::remove_file(&path);
     }

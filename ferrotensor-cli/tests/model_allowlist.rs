@@ -14,6 +14,7 @@ const SUPPORTED: &[&str] = &[
     "gpt2",
     "gpt_neo",
     "gpt_neox",
+    "gptj",
     "granite",
     "lfm2",
     "llama",

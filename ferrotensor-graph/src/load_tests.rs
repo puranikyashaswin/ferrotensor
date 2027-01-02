@@ -2526,6 +2526,179 @@ fn phi_checkpoint_loads_shared_norm_head_bias_and_refuses_bad_configs() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn gptj_checkpoint_loads_shared_norm_head_bias_and_refuses_bad_files() {
+    let gpu = gpu();
+    let hidden = 40usize;
+    let heads = 2usize;
+    let rotary_dim = 8usize;
+    let ffn = 64usize;
+    let tensors = |prefix: &str| {
+        let mut t = vec![
+            (
+                format!("{prefix}wte.weight"),
+                vec![VOCAB, hidden],
+                det_f32(VOCAB * hidden, 1),
+            ),
+            (
+                format!("{prefix}h.0.ln_1.weight"),
+                vec![hidden],
+                vec![1.0; hidden],
+            ),
+            (
+                format!("{prefix}h.0.ln_1.bias"),
+                vec![hidden],
+                det_f32(hidden, 2),
+            ),
+            (
+                format!("{prefix}ln_f.weight"),
+                vec![hidden],
+                vec![1.0; hidden],
+            ),
+            (
+                format!("{prefix}ln_f.bias"),
+                vec![hidden],
+                det_f32(hidden, 3),
+            ),
+        ];
+        for (name, seed) in [
+            ("q_proj", 10),
+            ("k_proj", 11),
+            ("v_proj", 12),
+            ("out_proj", 13),
+        ] {
+            t.push((
+                format!("{prefix}h.0.attn.{name}.weight"),
+                vec![hidden, hidden],
+                det_f32(hidden * hidden, seed),
+            ));
+        }
+        for (name, shape, seed) in [("fc_in", [ffn, hidden], 20), ("fc_out", [hidden, ffn], 21)] {
+            t.push((
+                format!("{prefix}h.0.mlp.{name}.weight"),
+                shape.to_vec(),
+                det_f32(shape[0] * shape[1], seed),
+            ));
+        }
+        t.push((
+            format!("{prefix}h.0.mlp.fc_in.bias"),
+            vec![ffn],
+            det_f32(ffn, 22),
+        ));
+        t.push((
+            format!("{prefix}h.0.mlp.fc_out.bias"),
+            vec![hidden],
+            det_f32(hidden, 23),
+        ));
+        t.push((
+            "lm_head.weight".to_string(),
+            vec![VOCAB, hidden],
+            det_f32(VOCAB * hidden, 50),
+        ));
+        t.push(("lm_head.bias".to_string(), vec![VOCAB], det_f32(VOCAB, 51)));
+        t
+    };
+    let try_build =
+        |name: &str, tensors: &[(String, Vec<usize>, Vec<f32>)]| -> Result<Lfm2Model, String> {
+            let dir = TempDir::new(name);
+            let cfg = serde_json::json!({
+                "model_type": "gptj",
+                "n_embd": hidden,
+                "n_head": heads,
+                "n_inner": ffn,
+                "n_layer": 1,
+                "n_positions": 32,
+                "rotary": true,
+                "rotary_dim": rotary_dim,
+                "activation_function": "gelu_new",
+                "layer_norm_epsilon": 1e-5,
+                "tie_word_embeddings": false,
+                "vocab_size": VOCAB
+            });
+            std::fs::write(dir.0.join("config.json"), cfg.to_string()).expect("config");
+            let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+                .iter()
+                .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+                .collect();
+            write_safetensors_f32(&dir.0, &borrowed);
+            let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+            let mut w = WeightsContext::new();
+            w.load_model_dir(&dir.0).expect("weights");
+            Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+                .build()
+                .map_err(|e| e.to_string())
+        };
+
+    for prefix in ["transformer.", ""] {
+        try_build("gptj-valid", &tensors(prefix)).expect("build gptj");
+    }
+    let mut old_masks = tensors("transformer.");
+    old_masks.push((
+        "transformer.h.0.attn.bias".to_string(),
+        vec![1, 1, 32, 32],
+        vec![0.0; 32 * 32],
+    ));
+    old_masks.push((
+        "transformer.h.0.attn.masked_bias".to_string(),
+        vec![1],
+        vec![0.0],
+    ));
+    let model = try_build("gptj-old-masks", &old_masks).expect("build gptj with old masks");
+
+    let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+        panic!("expected attention");
+    };
+    let (_, _, q_file) = old_masks
+        .iter()
+        .find(|(n, _, _)| n == "transformer.h.0.attn.q_proj.weight")
+        .expect("q");
+    let got = pollster::block_on(attn.q_proj.weight.data.to_vec(&gpu.ctx)).expect("q gpu");
+    assert_eq!(attn.q_proj.weight.data.shape, vec![hidden, hidden]);
+    for input in 0..hidden {
+        let want = q_file[2 * hidden + input];
+        let value = got[input * hidden + 1];
+        assert!(
+            (value - want).abs() < 1e-6,
+            "q row 2 input {input}: {value} vs {want}"
+        );
+    }
+
+    let valid = tensors("transformer.");
+    let without = |name: &str| {
+        let mut t = valid.clone();
+        t.retain(|(n, _, _)| n != name);
+        t
+    };
+    let mut extra_q_bias = valid.clone();
+    extra_q_bias.push((
+        "transformer.h.0.attn.q_proj.bias".to_string(),
+        vec![hidden],
+        det_f32(hidden, 30),
+    ));
+    let mut bad_q_shape = valid.clone();
+    for (n, shape, values) in &mut bad_q_shape {
+        if n == "transformer.h.0.attn.q_proj.weight" {
+            *shape = vec![hidden, hidden - 1];
+            values.truncate(hidden * (hidden - 1));
+        }
+    }
+    for (name, changed, text) in [
+        ("gptj-no-head", without("lm_head.weight"), "lm_head.weight"),
+        ("gptj-no-head-bias", without("lm_head.bias"), "lm_head.bias"),
+        (
+            "gptj-no-fc-in-bias",
+            without("transformer.h.0.mlp.fc_in.bias"),
+            "mlp.fc_in.bias",
+        ),
+        ("gptj-q-bias", extra_q_bias, "attn.q_proj.bias"),
+        ("gptj-bad-q", bad_q_shape, "expected [40, 40]"),
+    ] {
+        let err = try_build(name, &changed).err().expect(name);
+        assert!(err.contains(text), "{err}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn alibi_table_for_longer_sequence_grows_and_is_shared() {
     let gpu = gpu();
     for heads in [4usize, 6] {

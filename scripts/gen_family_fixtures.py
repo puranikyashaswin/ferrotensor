@@ -25,7 +25,11 @@ with LayerNorm, GQA, full RoPE, a sliding window, biases on all six block
 linears and a plain GELU-tanh MLP (`mlp.c_fc`, `mlp.c_proj`), and Phi uses
 `model.layers.N.*` with a single shared LayerNorm, parallel residuals, partial
 RoPE, `self_attn.dense`, biases on all six block linears and on `lm_head`, a
-plain GELU-new MLP (`mlp.fc1`, `mlp.fc2`) and an untied head.
+plain GELU-new MLP (`mlp.fc1`, `mlp.fc2`) and an untied head, and GPT-J uses
+`transformer.h.N.*` with a single shared LayerNorm (`ln_1`), parallel
+residuals, partial RoPE on neighbour pairs, no biases on attention, biases on
+`mlp.fc_in`, `mlp.fc_out` and `lm_head`, a plain GELU-new MLP and an untied
+head.
 
 `ferrotensor-trainer/tests/family_parity.rs` loads each checkpoint on the GPU
 and compares its logits, and the gradients of its LoRA adapters, with the
@@ -180,6 +184,19 @@ PHI_ROTARY_FACTOR = 0.4
 PHI_ROTARY_DIM = int(PHI_HEAD_DIM * PHI_ROTARY_FACTOR)
 PHI_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                "self_attn.dense", "mlp.fc1", "mlp.fc2"]
+
+# GPT-J: single shared LayerNorm, parallel residuals, partial RoPE (rotary_dim
+# 8 of head_dim 20) with neighbour pairs, no bias on attention, biases on
+# mlp.fc_in, mlp.fc_out and lm_head, plain GELU-new MLP and an untied head.
+GPTJ_HEADS = 2
+GPTJ_HEAD_DIM = 20
+GPTJ_HIDDEN = GPTJ_HEADS * GPTJ_HEAD_DIM
+GPTJ_FFN = 64
+GPTJ_POSITIONS = 128
+GPTJ_EPS = 1e-5
+GPTJ_ROTARY_DIM = 8
+GPTJ_LINEARS = ["attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.out_proj",
+                "mlp.fc_in", "mlp.fc_out"]
 
 LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
@@ -902,6 +919,116 @@ def check_phi(model, config):
     )
 
 
+def _gptj_variant(model, config, **overrides):
+    """Build a fresh GPTJForCausalLM from a modified config and load
+    `model`'s weights, since `rotary_dim` and the norm eps are set in
+    __init__ and `embed_positions` is a buffer, not a weight."""
+    alt_dict = config.to_dict()
+    alt_dict.update(overrides)
+    alt_config = transformers.GPTJConfig.from_dict(alt_dict)
+    alt_config._attn_implementation = "eager"
+    alt = transformers.GPTJForCausalLM(alt_config).to(torch.float32).eval()
+    state = {
+        k: v for k, v in model.state_dict().items()
+        if "embed_positions" not in k and not k.endswith(".inv_freq")
+    }
+    result = alt.load_state_dict(state, strict=False)
+    assert not result.unexpected_keys, result.unexpected_keys
+    assert all(
+        "embed_positions" in k or k.endswith(".inv_freq") for k in result.missing_keys
+    ), result.missing_keys
+    return alt
+
+
+def check_gptj(model, config):
+    """GPT-J: single shared LayerNorm with bias, parallel residuals, partial
+    RoPE (rotary_dim 8 of head_dim 20), no bias on attention, random bias on
+    mlp.fc_in, mlp.fc_out and lm_head, plain GELU-new MLP, untied head, and
+    rotary_dim, epsilon, lm_head bias and the q/k row pairing each move the
+    logits."""
+    backbone = model.transformer
+    block0 = backbone.h[0]
+    attn0 = block0.attn
+    assert not hasattr(block0, "ln_2")
+    assert not hasattr(block0, "post_attention_layernorm")
+    assert config.activation_function == "gelu_new", config.activation_function
+    assert config.rotary and config.scale_attn_weights
+    assert config.rotary_dim == GPTJ_ROTARY_DIM, config.rotary_dim
+    sample = torch.tensor([-2.0, -0.5, 0.0, 0.5, 2.0], dtype=torch.float32)
+    torch.testing.assert_close(
+        block0.mlp.act(sample),
+        torch.nn.functional.gelu(sample, approximate="tanh"),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    assert block0.ln_1.eps == GPTJ_EPS
+    assert backbone.ln_f.eps == GPTJ_EPS
+    assert block0.ln_1.bias is not None and block0.ln_1.bias.abs().max() > 0.1
+    assert backbone.ln_f.bias is not None and backbone.ln_f.bias.abs().max() > 0.1
+    for proj in ("q_proj", "k_proj", "v_proj", "out_proj"):
+        mod = getattr(attn0, proj)
+        assert mod.bias is None, f"attn.{proj} has a bias"
+    for linear in ("mlp.fc_in", "mlp.fc_out"):
+        mod = model.get_submodule(f"transformer.h.0.{linear}")
+        assert mod.bias is not None and mod.bias.abs().max() > 0.1, f"{linear} has no random bias"
+    assert model.lm_head.bias is not None and model.lm_head.bias.abs().max() > 0.1
+    assert attn0.q_proj.weight.shape == (GPTJ_HEADS * GPTJ_HEAD_DIM, GPTJ_HIDDEN)
+    assert attn0.k_proj.weight.shape == (GPTJ_HEADS * GPTJ_HEAD_DIM, GPTJ_HIDDEN)
+    assert attn0.v_proj.weight.shape == (GPTJ_HEADS * GPTJ_HEAD_DIM, GPTJ_HIDDEN)
+    assert attn0.out_proj.weight.shape == (GPTJ_HIDDEN, GPTJ_HEADS * GPTJ_HEAD_DIM)
+    assert block0.mlp.fc_in.weight.shape == (GPTJ_FFN, GPTJ_HIDDEN)
+    assert block0.mlp.fc_out.weight.shape == (GPTJ_HIDDEN, GPTJ_FFN)
+    assert model.lm_head.weight.shape == (VOCAB, GPTJ_HIDDEN)
+    assert model.lm_head.weight.data_ptr() != backbone.wte.weight.data_ptr()
+
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+
+        narrow_rope = _gptj_variant(model, config, rotary_dim=4)
+        with_narrow_rope = narrow_rope(input_ids=ids).logits
+
+        full_rope = _gptj_variant(model, config, rotary_dim=GPTJ_HEAD_DIM)
+        with_full_rope = full_rope(input_ids=ids).logits
+
+        alt_eps = _gptj_variant(model, config, layer_norm_epsilon=1e-1)
+        assert alt_eps.transformer.ln_f.eps == 1e-1
+        assert alt_eps.transformer.h[0].ln_1.eps == 1e-1
+        with_alt_eps = alt_eps(input_ids=ids).logits
+
+        no_head_bias = copy.deepcopy(model)
+        no_head_bias.lm_head.bias.zero_()
+        without_head_bias = no_head_bias(input_ids=ids).logits
+
+        reordered = copy.deepcopy(model)
+        for block in reordered.transformer.h:
+            block.attn.q_proj.weight.copy_(gptj_rope_halves(block.attn.q_proj.weight))
+            block.attn.k_proj.weight.copy_(gptj_rope_halves(block.attn.k_proj.weight))
+        with_reordered = reordered(input_ids=ids).logits
+
+    moved_narrow = (base - with_narrow_rope).abs().max().item()
+    assert moved_narrow > 0.05, (
+        f"changing rotary_dim to 4 does not change the logits ({moved_narrow})"
+    )
+    moved_full = (base - with_full_rope).abs().max().item()
+    assert moved_full > 0.05, (
+        f"changing rotary_dim to {GPTJ_HEAD_DIM} does not change the logits ({moved_full})"
+    )
+    moved_eps = (base - with_alt_eps).abs().max().item()
+    assert moved_eps > 0.05, (
+        f"changing layer_norm_epsilon does not change the logits ({moved_eps})"
+    )
+    moved_head_bias = (base - without_head_bias).abs().max().item()
+    assert moved_head_bias > 0.05, (
+        f"zeroing lm_head.bias does not change the logits ({moved_head_bias})"
+    )
+    moved_reordered = (base - with_reordered).abs().max().item()
+    assert moved_reordered > 0.05, (
+        f"reordering the q_proj and k_proj rows for Ferrotensor does not change the "
+        f"logits ({moved_reordered})"
+    )
+
+
 @dataclass
 class Row:
     """One family: its transformers class, config and live-feature check."""
@@ -1367,6 +1494,39 @@ FAMILIES = {
         seed=15,
         kind="phi",
     ),
+    # GPT-J: single shared LayerNorm with bias, parallel residuals, partial
+    # RoPE (rotary_dim 8 of head_dim 20), no bias on attention, biases on
+    # mlp.fc_in, mlp.fc_out and lm_head, plain GELU-new MLP and an untied head.
+    "gptj": Row(
+        cls="GPTJForCausalLM",
+        config={
+            "activation_function": "gelu_new",
+            "architectures": ["GPTJForCausalLM"],
+            "attn_pdrop": 0.0,
+            "bos_token_id": 62,
+            "embd_pdrop": 0.0,
+            "eos_token_id": 63,
+            "initializer_range": 0.02,
+            "layer_norm_epsilon": GPTJ_EPS,
+            "model_type": "gptj",
+            "n_embd": GPTJ_HIDDEN,
+            "n_head": GPTJ_HEADS,
+            "n_inner": GPTJ_FFN,
+            "n_layer": LAYERS,
+            "n_positions": GPTJ_POSITIONS,
+            "resid_pdrop": 0.0,
+            "rotary": True,
+            "rotary_dim": GPTJ_ROTARY_DIM,
+            "scale_attn_weights": True,
+            "tie_word_embeddings": False,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "vocab_size": VOCAB,
+        },
+        check=check_gptj,
+        seed=16,
+        kind="gptj",
+    ),
 }
 
 
@@ -1382,6 +1542,9 @@ def write_family(name, row, out):
         return
     if row.kind == "gpt_neox":
         write_gpt_neox(name, row, out)
+        return
+    if row.kind == "gptj":
+        write_gptj(name, row, out)
         return
     if row.kind == "opt":
         write_opt(name, row, out)
@@ -1991,6 +2154,99 @@ def write_phi(name, row, out):
             grad = model.get_parameter(weight).grad
             assert grad is not None and grad.abs().max() > 0, f"zero gradient for {weight}"
             expected[f"grad.{weight}"] = grad.contiguous()
+
+    weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
+    assert "lm_head.weight" in weights and "lm_head.bias" in weights
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def gptj_rope_halves(weight):
+    """View a GPT-J q_proj or k_proj weight as [heads, head_dim, hidden] and
+    take the rows 0, 2, 4, ... below rotary_dim, then 1, 3, 5, ... below
+    rotary_dim, then the rest."""
+    assert weight.shape == (GPTJ_HEADS * GPTJ_HEAD_DIM, GPTJ_HIDDEN), weight.shape
+    heads = weight.reshape(GPTJ_HEADS, GPTJ_HEAD_DIM, GPTJ_HIDDEN)
+    rotated = heads[:, :GPTJ_ROTARY_DIM, :]
+    rest = heads[:, GPTJ_ROTARY_DIM:, :]
+    return torch.cat(
+        [rotated[:, 0::2, :], rotated[:, 1::2, :], rest], dim=1
+    ).reshape(weight.shape).contiguous()
+
+
+def write_gptj(name, row, out):
+    """The GPT-J fixture: same files as `write_family`, GPT-J layout.
+
+    GPT-J turns neighbouring values of a head, Ferrotensor turns value i with
+    value i + rotary_dim / 2, and puts the rows of q_proj and k_proj in that
+    order when it loads them. So the gradients of q_proj.weight and
+    k_proj.weight are written in Ferrotensor's order: gptj_rope_halves views
+    the weight as [heads, head_dim, hidden] and takes the rows 0, 2, 4, ...
+    below rotary_dim, then 1, 3, 5, ... below rotary_dim, then the rest. The
+    weights in model.safetensors stay as transformers has them. Every other
+    gradient stays as it is."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and the token embedding wide. q_proj and
+    # k_proj are also wide: with small q and k the scores are almost equal,
+    # and RoPE would hardly move the logits. Everything else is of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith((".ln_1.weight", "ln_f.weight")):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name == "transformer.wte.weight":
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name.endswith(("q_proj.weight", "k_proj.weight")):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == VOCAB and max(IDS) < VOCAB
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    tied = model.lm_head.weight.data_ptr() == model.transformer.wte.weight.data_ptr()
+    assert not tied and not row.config["tie_word_embeddings"]
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    # Checkpoint weights are under `transformer.h.N.attn.*` and
+    # `transformer.h.N.mlp.*`, stored [out, in]; Ferrotensor names them
+    # `model.layers.N.self_attn.*` and `model.layers.N.mlp.*`. The q_proj and
+    # k_proj gradients are in Ferrotensor's halves order.
+    expected = {"logits": logits.detach().contiguous()}
+    for layer in range(LAYERS):
+        for linear in GPTJ_LINEARS:
+            weight = f"transformer.h.{layer}.{linear}.weight"
+            grad = model.get_parameter(weight).grad
+            assert grad is not None and grad.abs().max() > 0, f"zero gradient for {weight}"
+            if linear.endswith(("attn.q_proj", "attn.k_proj")):
+                grad = gptj_rope_halves(grad)
+            internal = linear.replace("attn.", "self_attn.")
+            expected[f"grad.model.layers.{layer}.{internal}.weight"] = grad.contiguous()
 
     weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
     assert "lm_head.weight" in weights and "lm_head.bias" in weights
