@@ -594,11 +594,11 @@ running quantized/MoE checks if the first-use check refused them) and reports
 each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
-too. `train` and `finetune`, and `eval` for the loss of text and for choices,
-send them there on a card with 16x16 matrices. Elsewhere they are off by
-default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is built, turns
-them on in every command, and any other value keeps them off in every command.
-Off, they run on the kernels that decode the weight in f32. On, the
+too. On a card with 16x16 matrices `train` and `finetune` send them there, but
+for `--task dpo`, and with 4-bit weights `eval` too, for the loss of text and
+for choices. Elsewhere they are off by default: `FERROTENSOR_COOP_QUANT=1`,
+read once when the engine is built, turns them on in every command, and any
+other value but an empty one keeps them off in every command. Off, they run on the kernels that decode the weight in f32. On, the
 weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
 the sums are f32; a value past the f16 range is clamped, counted as above, and
 marks its overflowing output row with a NaN (or every row of its output tile

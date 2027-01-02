@@ -283,8 +283,7 @@ pub(crate) async fn eval(args: &EvalArgs) -> Result<()> {
         items.truncate(n);
     }
     let mut base = load_base(&args.model, KernelTiming::Off).await?;
-    crate::use_coop_for_quantized(&base);
-    base.head_memory = args.head_memory_mib.map(crate::head_memory_bytes);
+    crate::set_up(&mut base, args.head_memory_mib, args.data.task, false);
     // Every choice is split before the first is scored, so that a bad one
     // fails before any output.
     let splitter = Splitter::new(&base.tokenizer, base.config.max_position_embeddings)?;

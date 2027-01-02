@@ -182,7 +182,7 @@ pub(crate) async fn eval(args: &EvalArgs) -> Result<()> {
         items.truncate(n);
     }
     let mut base = load_base(&args.model, KernelTiming::Off).await?;
-    base.head_memory = args.head_memory_mib.map(crate::head_memory_bytes);
+    crate::set_up(&mut base, args.head_memory_mib, args.data.task, false);
     // Every prompt is encoded and cut before the first is generated, so that a
     // bad one fails before any output.
     let vocab = base.config.vocab_size;

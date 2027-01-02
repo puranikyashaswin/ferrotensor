@@ -1,6 +1,7 @@
 //! The cooperative-matrix kernels as the default on a Vulkan NVIDIA GPU: the
 //! cached self-check verdict, the fall back to the f32 kernels when f16
-//! overflows in generate, eval and training, and the `f16_overflows` keys.
+//! overflows in generate, eval and training, the `f16_overflows` keys, and the
+//! commands that send products with 4-bit and 8-bit weights there.
 //!
 //! Each test asks `info --json` for `coop_default` and skips, with a message,
 //! when the kernels are not running on this device (any adapter but Vulkan
@@ -507,4 +508,211 @@ fn refused_self_check_overrules_calibration_in_tune_and_train() {
         summary.get("loss_scaler").is_none(),
         "refused self-check must keep coop kernels off despite cached calibration: {summary}"
     );
+}
+
+/// Whether the selected GPU runs the kernels by default and offers 16x16 matrices, which those
+/// for 4-bit and 8-bit weights take; prints why a test skips if not.
+fn runs_16x16_by_default(test: &str, cache: &Path) -> bool {
+    if !runs_by_default(test, cache) {
+        return false;
+    }
+    let info = json(&ferrotensor(&["info", "--json"], None, cache));
+    let adapters = info["adapters"].as_array().expect("adapters");
+    let selected = adapters.iter().find(|a| a["selected"] == true);
+    let shapes = selected.and_then(|a| a["cooperative_matrix"].as_array());
+    let sixteen = shapes.is_some_and(|shapes| {
+        let of_16 = |shape: &serde_json::Value| ["m", "n", "k"].iter().all(|d| shape[d] == 16);
+        shapes.iter().any(of_16)
+    });
+    if !sixteen {
+        eprintln!("{test}: skipped, this device has no 16x16 matrices");
+    }
+    sixteen
+}
+
+/// The summary of a run with `quant` for `FERROTENSOR_COOP_QUANT`, and whether it sent a product
+/// with quantized weights to these kernels: the first one checks them and keeps the verdict.
+fn run_quantized(args: &[&str], quant: Option<&str>) -> (serde_json::Value, bool) {
+    let cache = common::TempDir::new("coop-quant-cache");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+    command
+        .args(args)
+        .env(
+            "FERROTENSOR_AUTOTUNE_CACHE",
+            cache.path().join("autotune.txt"),
+        )
+        .env_remove(EXPERIMENTAL)
+        .env_remove("FERROTENSOR_COOP_QUANT")
+        .envs(quant.map(|value| ("FERROTENSOR_COOP_QUANT", value)));
+    let summary = json(&command.output().expect("run the ferrotensor binary"));
+    match std::fs::read_to_string(cache.path().join("coop-quant-check.txt")) {
+        Ok(stored) => {
+            assert_eq!(stored.lines().nth(1), Some("result=pass"), "{stored}");
+            (summary, true)
+        }
+        Err(_) => (summary, false),
+    }
+}
+
+fn write_lines(path: &Path, lines: &[serde_json::Value]) {
+    let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(path, lines).expect("write the data");
+}
+
+/// Trains two steps and scores a few rows on 4-bit and on 8-bit weights.
+#[test]
+#[ignore = "needs a GPU"]
+fn training_and_scoring_send_quantized_weights_to_the_coop_kernels() {
+    let cache = common::TempDir::new("coop-quant");
+    if !runs_16x16_by_default(
+        "training_and_scoring_send_quantized_weights_to_the_coop_kernels",
+        cache.path(),
+    ) {
+        return;
+    }
+    let model = model_dir("coop-quant-model", 1.0);
+    let data = common::TempDir::new("coop-quant-data");
+    let (rows, pairs, items) = (
+        data.path().join("rows.jsonl"),
+        data.path().join("pairs.jsonl"),
+        data.path().join("items.jsonl"),
+    );
+    let prompt = long_prompt();
+    write_lines(
+        &rows,
+        &vec![serde_json::json!({ "prompt": prompt, "response": "w9 w10 w11" }); 4],
+    );
+    write_lines(
+        &pairs,
+        &vec![
+            serde_json::json!({ "prompt": prompt, "chosen": "w9 w10", "rejected": "w11 w12" });
+            4
+        ],
+    );
+    write_lines(
+        &items,
+        &[serde_json::json!({ "id": 1, "context": prompt, "choices": ["w9 w10", "w11 w12"] })],
+    );
+    let run = |command: &str, task: &str, file: &Path, bits: &str, quant: Option<&str>| {
+        let out = common::TempDir::new("coop-quant-out");
+        let mut args = vec![command, "--model", s(model.path()), "--data", s(file)];
+        args.extend(["--task", task, "--json", bits]);
+        if bits == "--q4-weights" {
+            args.extend(["--q4-group", "32"]);
+        }
+        if task != "choices" {
+            args.push("--no-chat-template");
+        }
+        if command == "train" {
+            args.extend([
+                "--out",
+                s(out.path()),
+                "--max-steps",
+                "2",
+                "--lora-rank",
+                "4",
+            ]);
+            args.extend([
+                "--batch-size",
+                "2",
+                "--grad-accum",
+                "1",
+                "--eval-data",
+                s(file),
+            ]);
+        }
+        run_quantized(&args, quant)
+    };
+    for (command, task, file, bits, takes) in [
+        ("train", "sft", &rows, "--q4-weights", true),
+        ("train", "sft", &rows, "--q8-weights", true),
+        // The held-out score of pairs is not taken again after an overflow.
+        ("train", "dpo", &pairs, "--q4-weights", false),
+        ("eval", "sft", &rows, "--q4-weights", true),
+        ("eval", "sft", &rows, "--q8-weights", false),
+        ("eval", "choices", &items, "--q4-weights", true),
+        ("eval", "choices", &items, "--q8-weights", false),
+        ("eval", "dpo", &pairs, "--q4-weights", false),
+    ] {
+        let label = format!("{command} --task {task} {bits}");
+        let (summary, took) = run(command, task, file, bits, None);
+        assert_eq!(took, takes, "{label}: {summary}");
+        let (scalar, took) = run(command, task, file, bits, Some("0"));
+        assert!(!took, "{label} with the kernels kept off");
+        if task == "sft" {
+            let key = if command == "train" {
+                "final_loss"
+            } else {
+                "loss"
+            };
+            let of = |summary: &serde_json::Value| summary[key].as_f64().expect("a loss");
+            let (got, want) = (of(&summary), of(&scalar));
+            assert!(
+                (got - want).abs() < 2e-3 * want,
+                "{label}: {got} and {want}"
+            );
+        }
+    }
+}
+
+/// The plan search times its steps on the kernels that the training takes. Each of the two loads
+/// the model and so says once that a stored failure keeps them off.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_plan_search_times_quantized_weights_on_the_coop_kernels() {
+    let cache = common::TempDir::new("coop-quant-plan");
+    if !runs_16x16_by_default(
+        "the_plan_search_times_quantized_weights_on_the_coop_kernels",
+        cache.path(),
+    ) {
+        return;
+    }
+    let check = ["info", "--check", "--json"];
+    json(&ferrotensor(&check, None, cache.path()));
+    let stored = std::fs::read_to_string(cache.path().join("coop-check.txt")).expect("a verdict");
+    let header = stored.lines().next().expect("header line");
+    std::fs::write(
+        cache.path().join("coop-quant-check.txt"),
+        format!("{header}\nresult=fail\tinjected by the test\n"),
+    )
+    .expect("write a failed verdict");
+
+    let model = common::TempDir::new("coop-quant-plan-model");
+    common::write_tiny_llama(model.path());
+    common::write_tiny_chatml_tokenizer(model.path());
+    let data = model.path().join("rows.jsonl");
+    let row = |i| serde_json::json!({ "prompt": format!("w{i} w5 w6"), "response": "w20 w21" });
+    write_lines(&data, &(4..36).map(row).collect::<Vec<_>>());
+    let out = common::TempDir::new("coop-quant-plan-out");
+    let run = ferrotensor(
+        &[
+            "finetune",
+            "--model",
+            s(model.path()),
+            "--data",
+            s(&data),
+            "--out",
+            s(out.path()),
+            "--memory-mib",
+            "8192",
+            "--seq-len",
+            "32",
+            "--max-steps",
+            "2",
+            "--no-merge",
+            "--q4-weights",
+            "--q4-group",
+            "32",
+            "--autotune-plan",
+            "--json",
+        ],
+        None,
+        cache.path(),
+    );
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    let said = stderr
+        .matches("quantized/MoE cooperative kernels failed")
+        .count();
+    assert_eq!(said, 2, "{stderr}");
 }
