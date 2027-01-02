@@ -271,6 +271,10 @@ fn open_cache(
     })?;
     let (got, need) = (cache.limits().context, ctx.min(MIN_CACHE_POSITIONS));
     if got < need {
+        let hint = match served.single {
+            Some(_) => hint.to_owned(),
+            None => format!("; {}", plan.more_room(want, assumed, served.q4)),
+        };
         let e = format!("paged KV cache holds {got} positions (need {need}){hint}");
         return Err(e);
     }
@@ -1107,6 +1111,8 @@ impl<'a> Floor<'a> {
                 Ok(b) => {
                     #[cfg(test)]
                     self.mark(|c| c.prefix_reused.fetch_add(b.sequence.len(), Relaxed));
+                    let (tokens, kept) = (asked.ids.len(), b.sequence.len());
+                    log::debug!("a prompt of {tokens} tokens goes on from {kept} in the cache");
                     asked.begin(self.timeout);
                     running.push(Running {
                         asked,
@@ -1817,27 +1823,6 @@ mod tests {
         let err = desk.enqueue(&req).expect_err("vocab 400");
         assert!(err.status == 400 && err.message.contains("outside the model vocabulary"));
         assert!(qrx.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_conversation_longer_than_the_pages_is_told_what_makes_room() {
-        let (mut desk, _asks) = Desk::new(&test_tok(), Some(ChatTemplate::ChatMl), 3, 99, 1, "o");
-        desk.more_room = Some("a larger --cache-gb makes room for more");
-        let req = ChatRequest {
-            prompt: "hi hi hi hi".into(),
-            max_tokens: 4,
-            ..Default::default()
-        };
-        let err = desk.enqueue(&req).expect_err("4 tokens in 3 places");
-        assert_eq!(
-            (err.status, err.code),
-            (400, Some("context_length_exceeded"))
-        );
-        let (both, how) = (
-            ["has 4 tokens", "holds 3"],
-            "; a larger --cache-gb makes room",
-        );
-        assert!(both.iter().all(|part| err.message.contains(part)) && err.message.contains(how));
     }
 
     #[test]

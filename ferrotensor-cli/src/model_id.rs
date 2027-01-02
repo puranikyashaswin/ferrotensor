@@ -135,6 +135,12 @@ impl ModelSource {
     /// it.
     pub fn config(&self) -> Result<Lfm2Config> {
         let mut config = self.model_config()?;
+        self.add_end_tokens(&mut config);
+        Ok(config)
+    }
+
+    /// Adds the end tokens of the model's `generation_config.json` to `config`.
+    pub(crate) fn add_end_tokens(&self, config: &mut Lfm2Config) {
         // Many chat models name the token that ends a turn only there. A file
         // that cannot be read leaves the model as usable as it was without it.
         let added = match self.generation_config() {
@@ -148,7 +154,6 @@ impl ModelSource {
                 self.path().display()
             );
         }
-        Ok(config)
     }
 
     /// The bytes of the model's `generation_config.json`, `None` without one.
