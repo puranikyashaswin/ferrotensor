@@ -202,6 +202,44 @@ fn the_reduced_model_gives_what_the_reference_gives() {
 
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn the_bytes_of_the_weights_are_known_before_they_are_loaded() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let (gpu, config) = (common::gpu(), config(&dir));
+    let short = config.dense_tokens();
+    for (bits, f16_weights, positions) in [
+        (0, false, TOKENS),
+        (0, true, TOKENS),
+        (0, true, short),
+        (4, true, TOKENS),
+        (8, true, TOKENS),
+    ] {
+        if bits == 8 && !gpu.engine.q8_available(&gpu.ctx) {
+            continue;
+        }
+        let source = Arc::new(Changed {
+            bits,
+            ..Changed::new(&dir)
+        });
+        let options = Qwen4PagedOptions {
+            f16_weights,
+            positions,
+        };
+        let said = Qwen4PagedModel::weight_bytes(&config, source.as_ref(), options).unwrap();
+        let before = gpu.ctx.memory().live_bytes();
+        let (ctx, config) = (gpu.ctx.clone(), config.clone());
+        let model = Qwen4PagedModel::load(ctx, &gpu.engine, config, source, options).unwrap();
+        let held = gpu.ctx.memory().live_bytes() - before;
+        drop(model);
+        println!("{bits} bits, f16 {f16_weights}, {positions} positions: {said} said, {held} held");
+        // The model also holds the sizes that kernels read, a few bytes each.
+        assert!(held.abs_diff(said) < said / 500, "{said} said, {held} held");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
 fn texts_side_by_side_and_from_kept_places_give_what_the_reference_gives() {
     let Some(dir) = fixture() else {
         return;

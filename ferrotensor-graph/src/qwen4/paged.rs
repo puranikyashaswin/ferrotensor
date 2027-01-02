@@ -13,7 +13,7 @@
 use super::embedding::EmbeddingRows;
 use super::model::{index_shape, load_expert, load_hc, Qwen4Model};
 use super::ngram::{NgramGate, NgramRows};
-use super::required::{indexer_tensors, required_tensors};
+use super::required::{indexer_tensors, required_tensors, TensorSpec};
 use super::source::{Qwen4Source, SourceRows};
 use super::{expect_len, vector, HyperConnection, NgramConfig, NgramHasher, Proj, Qwen4Error};
 use crate::model_builder::qwen35::{by_tap, paired, partly_turned_attention, pick_rows};
@@ -30,6 +30,16 @@ use ferrotensor_backend::{
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// The matrices that choose, by a part of their names: they are in f32 on the device.
+const IN_F32: [&str; 6] = [
+    "hyper_connection",
+    ".in_proj_a.",
+    ".in_proj_b.",
+    ".mlp.gate.",
+    ".shared_expert_gate.",
+    ".index_qk_proj.",
+];
 
 /// How [`Qwen4PagedModel::load`] keeps a checkpoint.
 #[derive(Clone, Copy, Debug)]
@@ -701,6 +711,45 @@ impl Qwen4PagedModel {
             config,
             source,
         })
+    }
+
+    /// The bytes of the weights that [`load`](Self::load) puts on the device, which the
+    /// checkpoint says before one is read.
+    ///
+    /// # Errors
+    /// When the settings of the n-gram layer do not fit or a matrix is not in the checkpoint.
+    pub fn weight_bytes(
+        config: &Qwen4Config,
+        source: &dyn Qwen4Source,
+        options: Qwen4PagedOptions,
+    ) -> Result<u64, Qwen4Error> {
+        // The embedding, which is the first, and the n-gram table are read by rows.
+        let mut tensors = required_tensors(config)?.split_off(1);
+        tensors.retain(|t| !t.name.contains("ngram_embedding"));
+        if options.positions > config.dense_tokens() {
+            tensors.extend(indexer_tensors(config));
+        }
+        let mut bytes = 0;
+        for TensorSpec { name, shape, .. } in &tensors {
+            let (values, rows) = (shape.iter().product::<usize>(), shape[0]);
+            let in_f32 = shape.len() != 2 || IN_F32.iter().any(|part| name.contains(part));
+            // The kernel of the experts reads 4 bits and f16 only.
+            let shared = name.contains(".shared_expert.");
+            bytes += if in_f32 {
+                4 * values
+            } else if !shared && source.q8_rows(name, 0, 0)?.is_some() {
+                4 * q8::packed_words(values / rows, rows)
+            } else if let Some(row) = source.q4_rows(name, 0, 1)? {
+                4 * row.words.len() * rows
+            } else if shared || options.f16_weights {
+                2 * values
+            } else {
+                4 * values
+            };
+        }
+        let in_f16 = ExpertEncoding::F16.slot_bytes(config.hidden, config.moe_inter);
+        let expert = source.raw_experts().map_or(in_f16, |raw| raw.entry_bytes);
+        Ok((bytes + config.layers * config.experts * expert) as u64)
     }
 
     /// The embeddings of `ids`, the same in every residual stream.

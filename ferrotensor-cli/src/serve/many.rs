@@ -170,6 +170,48 @@ fn plan_memory(
     }
 }
 
+/// The memory of the GPU that the server plans with.
+pub(super) struct Room {
+    /// Bytes for the weights, those on the device included, and for what comes beside them.
+    pub(super) free: u64,
+    /// Whether nothing could say how much the GPU has.
+    pub(super) assumed: bool,
+    /// Whether it is the memory of the host.
+    shared: bool,
+}
+
+impl Room {
+    pub(super) fn of(ctx: &WgpuContext, vram_mib: Option<u64>) -> Self {
+        let weights = ctx.memory().live_bytes();
+        let ad = list_adapters().into_iter().find(|a| a.selected);
+        let shared = ad.as_ref().is_some_and(plan::shares_system_memory);
+        let mut nv_free = None;
+        let ba = BudgetArgs {
+            memory_mib: None,
+            vram_mib,
+        };
+        let b = plan::budget(&ba, ad.as_ref(), plan::total_ram_mib(), || {
+            let (t, f) = plan::nvidia_smi_memory_for(ad.as_ref().map(|a| a.name.as_str()))?;
+            nv_free = f;
+            Ok(t)
+        });
+        let (assumed, cap) = (b.source == BudgetSource::Assumed, b.mib * MIB);
+        let free = if vram_mib.is_some() || assumed {
+            cap
+        } else if shared {
+            let p = admission::probe(Some(cap));
+            p.map_or(cap, |p| cap.min(weights.saturating_add(p.available_ram)))
+        } else {
+            nv_free.map_or(cap, |f| (weights + f * MIB).min(cap))
+        };
+        Self {
+            free,
+            assumed,
+            shared,
+        }
+    }
+}
+
 /// Bytes per token `DecodeCache::new` allocates, counting layers without f16 loads in f32.
 fn solo_tok(sh: &[LayerShape], f16: bool, mut ok: impl FnMut(&LayerShape) -> bool) -> u64 {
     let dt = |half| if half { DType::FP16 } else { DType::FP32 };
@@ -231,18 +273,16 @@ impl<'a> Served<'a> {
 
 type Opened = (Conversations, MemPlan, usize, usize);
 
-#[expect(clippy::too_many_arguments, reason = "paged KV cache sizing inputs")]
 fn open_cache(
     served: &Served<'_>,
-    free: u64,
+    room: &Room,
     weights: u64,
     want: Option<u64>,
     ctx: usize,
     kv_dt: KvCacheDtype,
-    shared: bool,
-    assumed: bool,
 ) -> std::result::Result<Opened, String> {
     let (model, eng, g) = (served.model, served.engine, served.ctx);
+    let (free, assumed) = (room.free, room.assumed);
     let (sh, f16) = (model.layer_shapes()?, kv_dt == KvCacheDtype::F16);
     let ok = |s: &LayerShape| eng.kv_cache_f16_ready(g, (s.heads, s.kv_heads, s.head_dim));
     let mut layers: Vec<u64> = sh.chunks(1).map(|s| solo_tok(s, f16, ok)).collect();
@@ -260,7 +300,7 @@ fn open_cache(
         want,
         &held,
         longest_single,
-        shared,
+        room.shared,
         assumed,
     );
     let (mr, mo) = step_row_limits(model, &sh, g);
@@ -311,31 +351,12 @@ pub(super) fn run(
     defaults: Defaults,
     listener: TcpListener,
 ) -> Result<Option<(TcpListener, Defaults, String)>> {
-    let weights = base.ctx.memory().live_bytes();
-    let ad = list_adapters().into_iter().find(|a| a.selected);
-    let shared = ad.as_ref().is_some_and(plan::shares_system_memory);
-    let (mut nv_free, vram_mib) = (None, args.qwen4.vram_mib);
-    let ba = BudgetArgs {
-        memory_mib: None,
-        vram_mib,
-    };
-    let b = plan::budget(&ba, ad.as_ref(), plan::total_ram_mib(), || {
-        let (t, f) = plan::nvidia_smi_memory_for(ad.as_ref().map(|a| a.name.as_str()))?;
-        nv_free = f;
-        Ok(t)
-    });
-    let (assumed, cap) = (b.source == BudgetSource::Assumed, b.mib * MIB);
-    let free = if vram_mib.is_some() || assumed {
-        cap
-    } else if shared {
-        let p = admission::probe(Some(cap));
-        p.map_or(cap, |p| cap.min(weights.saturating_add(p.available_ram)))
-    } else {
-        nv_free.map_or(cap, |f| (weights + f * MIB).min(cap))
-    };
+    let (weights, vram_mib) = (base.ctx.memory().live_bytes(), args.qwen4.vram_mib);
+    let room = Room::of(base.ctx, vram_mib);
+    let (free, assumed) = (room.free, room.assumed);
     let (ctx, kv_dt) = (base.context, args.kv_cache.dtype());
     let want = args.cache_gb.map(|g| (g * 1e9) as u64);
-    let r = open_cache(base, free, weights, want, ctx, kv_dt, shared, assumed);
+    let r = open_cache(base, &room, weights, want, ctx, kv_dt);
     let (cache, plan, mr, mo) = match r {
         Ok(v) => v,
         Err(reason) => return Ok(Some((listener, defaults, reason))),
@@ -2459,7 +2480,14 @@ mod tests {
         assert!(p.is_some() && base.ctx.pool.max_pooled_bytes() == 128 * MIB);
         let (w, f16) = (base.ctx.memory().live_bytes(), KvCacheDtype::F16);
         let served = served(&base, &model, true);
-        let oc = |f, dt| open_cache(&served, f, w, None, 512, dt, false, true);
+        let oc = |free, dt| {
+            let room = Room {
+                free,
+                assumed: true,
+                shared: false,
+            };
+            open_cache(&served, &room, w, None, 512, dt)
+        };
         assert!(oc(w, f16).err().unwrap().contains("--vram-mib"));
         assert!(oc(4096 * MIB, f16).unwrap().1.total() <= 4096 * MIB);
         let (ls, eng, g) = (model.layer_shapes().unwrap(), &base.engine, &base.ctx);
