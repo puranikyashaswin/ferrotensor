@@ -1,5 +1,6 @@
 //! Concurrent multi-conversation serving over the paged KV cache.
 
+use super::qwen4::CallTags;
 use super::{
     fit_reply, send_api_error, start_listener, ApiError, ChatRequest, Defaults, IdGenerator,
     JobSocket, ReplyTransport, ServeArgs, CLIENT_CHECK_TOKENS, MIN_CACHE_POSITIONS,
@@ -226,6 +227,8 @@ pub(super) struct Served<'a> {
     pub(super) tokenizer: &'a Tokenizer,
     /// A built-in template; `None` for the one that the tokenizer holds.
     pub(super) template: Option<ChatTemplate>,
+    /// The tags of a tool call, where the tokenizer drops them.
+    pub(super) tags: Option<CallTags>,
     pub(super) model: &'a dyn PagedModel,
     /// The model for the single cache of a client that is alone. Without one that client runs on
     /// the pages like all others.
@@ -263,6 +266,7 @@ impl<'a> Served<'a> {
             engine: &base.engine,
             tokenizer,
             template,
+            tags: None,
             model,
             single: Some((base, model)),
             vocab: model.vocab_size().unwrap_or(config.vocab_size),
@@ -380,7 +384,7 @@ pub(super) fn run(
     let (tok, to) = (base.tokenizer, Duration::from_secs(args.request_timeout));
     let (depth, vocab) = (MANY_QUEUE_DEPTH, base.vocab);
     let (mut desk, asks) = Desk::new(tok, base.template, limit, vocab, depth, name);
-    desk.more_room = more_room;
+    (desk.more_room, desk.tags) = (more_room, base.tags);
     let mut floor = Floor::new(base, cache, solo, to, mr, mo);
     let addr = listener.local_addr()?;
     let (_, _, acc) = start_listener(listener, name.to_owned(), defaults, Some(desk))?;
@@ -469,6 +473,7 @@ pub(super) struct Desk {
     waiting: Arc<AtomicUsize>,
     tokenizer: Arc<Tokenizer>,
     template: Option<ChatTemplate>,
+    tags: Option<CallTags>,
     context: usize,
     /// What a client whose conversation is too long is told to do about it.
     more_room: Option<&'static str>,
@@ -494,6 +499,7 @@ impl Desk {
             waiting: Arc::default(),
             tokenizer: Arc::new(tok.clone()),
             template,
+            tags: None,
             context,
             more_room: None,
             vocab,
@@ -558,7 +564,13 @@ impl Desk {
             Err(err) => return send_api_error(sock.stream_mut(), &err),
         };
         let tr = ReplyTransport::open_deferred(sock.stream_mut(), req, self.ids.next());
-        let out = write_reply(tr, &self.tokenizer, &replies, n_prompt, max_new);
+        let out = write_reply(
+            tr,
+            (&self.tokenizer, self.tags),
+            &replies,
+            n_prompt,
+            max_new,
+        );
         cancel.store(true, Relaxed);
         out
     }
@@ -566,7 +578,7 @@ impl Desk {
 
 fn write_reply(
     mut tr: ReplyTransport<'_>,
-    tok: &Tokenizer,
+    (tok, tags): (&Tokenizer, Option<CallTags>),
     replies: &Receiver<Event>,
     n_prompt: usize,
     max_new: usize,
@@ -593,7 +605,8 @@ fn write_reply(
             }
             Ok(Event::Token(id)) => {
                 gen.push(id);
-                let text = match tok.decode(&gen) {
+                let text = tags.map_or_else(|| tok.decode(&gen), |tags| tags.decode(tok, &gen));
+                let text = match text {
                     Ok(t) => t,
                     Err(e) => return tr.fail_with(&ApiError::new(500, e)),
                 };
@@ -1620,6 +1633,10 @@ mod tests {
         let b = format!(
             r#"{{"messages":[{{"role":"user","content":"{msg}"}}],"max_tokens":{n},"temperature":0,"stream":{stream}{o}}}"#
         );
+        post_body(addr, &b)
+    }
+
+    fn post_body(addr: SocketAddr, b: &str) -> TcpStream {
         let h = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len());
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -1837,6 +1854,67 @@ mod tests {
         hs.into_iter().for_each(|h| h.join().unwrap());
     }
 
+    /// The tokenizer of Qwen4 drops the tags of a call when it decodes.
+    #[test]
+    fn a_tool_call_of_qwen4_is_read_and_the_next_turn_goes_on_from_it() {
+        const TAGS: [&str; 6] = [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+        ];
+        const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        let mut tokenizer = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let added = TAGS.iter().zip(259..).map(|(tag, id)| {
+            serde_json::json!({"id": id, "content": tag, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true})
+        });
+        tokenizer["added_tokens"] = added.collect();
+        let text = tokenizer.to_string();
+        let tok = Tokenizer::from_json_text(std::path::Path::new("t"), &text, None).unwrap();
+        let (mut desk, asks) = Desk::new(&tok, None, 4096, 400, 4, "t");
+        desk.tags = Some(CallTags::of(&tok).unwrap());
+        let (listener, addr) = bind();
+        let defaults = Defaults {
+            template: crate::serve::Template::Qwen4,
+            ..defaults()
+        };
+        let _acceptor = start_listener(listener, "t".into(), defaults, Some(desk)).unwrap();
+        // In place of the model: what it is asked, and the tokens it then writes.
+        let model = thread::spawn(move || {
+            [CALL, "Sunny."].map(|reply| {
+                let asked = asks.recv().unwrap();
+                let ids = tok.encode_continuation(reply).unwrap();
+                ids.iter().for_each(|&id| asked.send(Event::Token(id)));
+                asked.send(Event::End { timed_out: false });
+                (asked.ids, [ids, vec![260]].concat())
+            })
+        });
+        let tool = serde_json::json!({"type": "function", "function": {"name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+        let mut messages = vec![serde_json::json!({"role": "user", "content": "Paris?"})];
+        let ask = |messages: &[serde_json::Value]| {
+            let body = serde_json::json!({"messages": messages, "tools": [tool]});
+            let mut reply = String::new();
+            let mut stream = post_body(addr, &body.to_string());
+            stream.read_to_string(&mut reply).unwrap();
+            json(reply.split_once("\r\n\r\n").unwrap().1)["choices"][0].clone()
+        };
+        let first = ask(&messages);
+        assert_eq!(first["finish_reason"], "tool_calls", "{first}");
+        let call = &first["message"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "get_weather");
+        assert_eq!(call["function"]["arguments"], r#"{"city": "Paris"}"#);
+        let answer =
+            serde_json::json!({"role": "tool", "tool_call_id": call["id"], "content": "Sun"});
+        messages.extend([first["message"].clone(), answer]);
+        assert_eq!(ask(&messages)["message"]["content"], "Sunny.");
+        let [(prompt, reply), (next, _)] = model.join().unwrap();
+        assert!(next.starts_with(&[prompt, reply].concat()));
+    }
+
     #[test]
     fn write_reply_streams_metaspace() {
         let (tok, (l, addr)) = (test_tok(), bind());
@@ -1849,7 +1927,7 @@ mod tests {
         let h = thread::spawn(move || {
             let id = IdGenerator::new("t".into()).next();
             let tr = ReplyTransport::open_deferred(&mut s, &req, id);
-            write_reply(tr, &t1, &rx, 2, n).unwrap();
+            write_reply(tr, (&t1, None), &rx, 2, n).unwrap();
         });
         tx.send(Event::Started).unwrap();
         let mut rd = BufReader::new(c);
@@ -2147,6 +2225,7 @@ mod tests {
             engine: &engine,
             tokenizer: &tokenizer,
             template: None,
+            tags: None,
             model: &model,
             single: None,
             vocab: 300,

@@ -103,6 +103,7 @@ impl Loaded {
             engine: &self.engine,
             tokenizer: &self.tokenizer,
             template: None,
+            tags: None,
             model: &self.model,
             single: None,
             vocab: self.config.vocab_size,

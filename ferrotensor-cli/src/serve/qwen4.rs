@@ -160,9 +160,45 @@ fn pack_name(pack: &Path) -> String {
 /// The ids of the two tags that open and close a tool call; the tokenizer
 /// drops them when it decodes, and the parser needs them.
 #[derive(Debug, Clone, Copy)]
-struct CallTags {
+pub(super) struct CallTags {
     open: u32,
     close: u32,
+}
+
+impl CallTags {
+    pub(super) fn of(tokenizer: &Tokenizer) -> Result<Self> {
+        Ok(Self {
+            open: qwen4_run::single_token(tokenizer, CALL_OPEN)?,
+            close: qwen4_run::single_token(tokenizer, CALL_CLOSE)?,
+        })
+    }
+
+    /// The text of `reply`, with the tags where their ids stand.
+    ///
+    /// # Errors
+    /// Those of the tokenizer.
+    pub(super) fn decode(
+        self,
+        tokenizer: &Tokenizer,
+        reply: &[u32],
+    ) -> std::result::Result<String, String> {
+        let mut text = String::new();
+        let mut start = 0;
+        for (i, &id) in reply.iter().enumerate() {
+            let tag = if id == self.open {
+                CALL_OPEN
+            } else if id == self.close {
+                CALL_CLOSE
+            } else {
+                continue;
+            };
+            text.push_str(&tokenizer.decode(&reply[start..i])?);
+            text.push_str(tag);
+            start = i + 1;
+        }
+        text.push_str(&tokenizer.decode(&reply[start..])?);
+        Ok(text)
+    }
 }
 
 /// Rejects `serve` flags that `qwen4_moe` models do not support.
@@ -306,10 +342,7 @@ impl Backend {
         let config = qwen4_run::load_config(input)?;
         let tokenizer = qwen4_run::load_tokenizer(input)?;
         let chat = qwen4_run::chat_ids(&tokenizer)?;
-        let tags = CallTags {
-            open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
-            close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
-        };
+        let tags = CallTags::of(&tokenizer)?;
         // The whole conversation shares one sequence of at most `--context`
         // tokens.
         let positions = args.qwen4.context;
@@ -429,27 +462,6 @@ impl Backend {
             .map_err(|e| ApiError::new(500, e))?;
         fit_prompt(self.positions, ids.len())?;
         Ok(ids)
-    }
-
-    /// The text of the reply so far. The tokenizer drops the tool tags when
-    /// it decodes, so they are put back where their ids stand.
-    fn decode_reply(&self, reply: &[u32]) -> Result<String> {
-        let mut text = String::new();
-        let mut start = 0;
-        for (i, &id) in reply.iter().enumerate() {
-            let tag = if id == self.tags.open {
-                CALL_OPEN
-            } else if id == self.tags.close {
-                CALL_CLOSE
-            } else {
-                continue;
-            };
-            text.push_str(&self.tokenizer.decode(&reply[start..i])?);
-            text.push_str(tag);
-            start = i + 1;
-        }
-        text.push_str(&self.tokenizer.decode(&reply[start..])?);
-        Ok(text)
     }
 
     /// The end of the system message of the request in `ids`, when the cache
@@ -632,7 +644,7 @@ impl Backend {
                 break;
             }
             reply.push(next);
-            let text = self.decode_reply(&reply)?;
+            let text = self.tags.decode(&self.tokenizer, &reply)?;
             if let Some(fresh) = stable_tail(&text, emitted) {
                 out.push_text(fresh);
                 emitted += fresh.len();
@@ -658,7 +670,7 @@ impl Backend {
             self.watcher.after_token(&self.ctx, &mut self.model, true)?;
             self.errors.read()?;
         }
-        let text = self.decode_reply(&reply)?;
+        let text = self.tags.decode(&self.tokenizer, &reply)?;
         if let Some(rest) = text.get(emitted..).filter(|rest| !rest.is_empty()) {
             out.push_text(rest);
         }
