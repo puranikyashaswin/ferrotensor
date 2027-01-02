@@ -5,9 +5,11 @@
 //! [`coop_default_allowed`](crate::adapters::coop_default_allowed)), so a
 //! driver that computes them wrongly must not go unseen. The first engine on
 //! an adapter, driver and Ferrotensor version runs a coop matmul that takes
-//! the one-pass route, one that splits K and (unless `FERROTENSOR_FLASH_COOP=0`
-//! switches it off) a coop flash forward pass on tiny shapes, compares each
+//! the one-pass route and one that splits K on tiny shapes, compares each
 //! with the scalar kernels, and writes the verdict next to the autotune cache.
+//! Unless `FERROTENSOR_FLASH_COOP=0` switches it off, attention follows, forward
+//! and backward, with a verdict and a file of its own for each size of a head: a
+//! failure keeps the kernels of that size off and no others.
 //! A pass is cached only when every available core check ran, so with
 //! `FERROTENSOR_FLASH_COOP=0` on a flash-capable adapter a pass is not stored
 //! and each start checks again; otherwise a later run reads the stored verdict
@@ -18,7 +20,10 @@
 use super::autotune_cache::{cache_path, write_atomic, Platform};
 use super::{adapter_header, CoopConfig, CoopTile};
 use crate::adapters::CheckResult;
-use crate::engine::{ComputeEngine, Epilogue, ExpertEncoding, ExpertSlots, MatmulPath, RowPicks};
+use crate::engine::flash_coop::FlashCoop;
+use crate::engine::{
+    AttentionOptions, ComputeEngine, Epilogue, ExpertEncoding, ExpertSlots, MatmulPath, RowPicks,
+};
 use crate::engine::{PagedRows, PagedSpan, PAGE};
 use crate::q4::Q4Group;
 use crate::{ReadbackError, UnifiedTensor, WgpuContext};
@@ -32,15 +37,21 @@ const FILE_NAME: &str = "coop-check.txt";
 /// File name of the optional quantized/MoE verdict, next to the autotune cache file.
 const QUANT_FILE_NAME: &str = "coop-quant-check.txt";
 
+/// Error the coop attention and its gradients may have, as a part of the largest value of the
+/// plain kernels' result. Rounding Q, K, V and P to f16 takes up to 0.002 of it.
+const ATTENTION_TOLERANCE: f32 = 1e-2;
+
 /// Relative error the coop matmul may have against the scalar one. The coop
 /// kernel rounds `a` to f16 (2^-11 per element), the scalar one does not.
 const MATMUL_TOLERANCE: f32 = 2e-2;
 
-/// Absolute error the coop attention may have against the scalar one on
-/// inputs in [-1, 1]: Q, K, V and P are rounded to f16.
+/// Absolute error the coop attention may have against the scalar one in probe 4 of the
+/// calibration, on inputs in [-1, 1]: Q, K, V and P are rounded to f16. The first-use check has
+/// [`ATTENTION_TOLERANCE`].
 pub(crate) const FLASH_TOLERANCE: f32 = 3e-2;
 
-/// The same for the attention over pages. One key too many among 100 moves a value by more.
+/// Absolute error the coop attention over pages may have against the kernel it replaces, on
+/// inputs in [-1, 1]. One key too many among 100 moves a value by more.
 const PAGED_TOLERANCE: f32 = 1e-3;
 
 /// What the check found.
@@ -191,6 +202,17 @@ pub(crate) fn compare(got: &[f32], want: &[f32]) -> (f32, f32) {
     (err, peak)
 }
 
+/// A pass, or the first failure of `results`.
+fn verdict_of(results: &[CheckResult]) -> Verdict {
+    match results.iter().find(|r| !r.passed()) {
+        None => Verdict::Pass,
+        Some(bad) => Verdict::Fail(format!(
+            "{} differs from the scalar kernel by {} (limit {})",
+            bad.name, bad.max_abs_err, bad.tolerance
+        )),
+    }
+}
+
 /// A failed check: the error is infinite, so it never passes.
 fn failed(name: String) -> CheckResult {
     CheckResult {
@@ -267,37 +289,82 @@ impl ComputeEngine {
         })
     }
 
-    /// Runs coop flash attention forward at head size 64 and the scalar
-    /// kernel on the same inputs.
-    async fn coop_flash_check(&self, ctx: &WgpuContext) -> Result<CheckResult, ReadbackError> {
-        let (seq, heads, dim) = (64usize, 2usize, 64usize);
-        let name = format!("coop flash attention 1x{seq}x{heads}x{dim}");
-        let shape = [1, seq, heads, dim];
-        let q = UnifiedTensor::new(ctx, &values(seq * heads * dim, 3), &shape);
-        let k = UnifiedTensor::new(ctx, &values(seq * heads * dim, 4), &shape);
-        let v = UnifiedTensor::new(ctx, &values(seq * heads * dim, 5), &shape);
-        let (coop, scalar) = (
-            UnifiedTensor::empty(ctx, &shape),
-            UnifiedTensor::empty(ctx, &shape),
-        );
-        let was_on = self.flash_coop_active();
-        let runs = self.flash_coop_runs().0;
+    /// Runs coop flash attention for heads of `d` values and the plain kernels on the same
+    /// inputs as a training step does: forward, then backward, with the rotation in the kernel.
+    /// 80 rows end inside a tile of 64 and of 32. The kernels may count no f16 overflow: a count
+    /// makes training skip its step and a reply run again on the f32 kernels.
+    async fn coop_flash_check(
+        &self,
+        ctx: &WgpuContext,
+        d: u32,
+    ) -> Result<CheckResult, ReadbackError> {
+        let name = format!("coop flash attention 1x80x2x{d}");
+        let Some(flash) = self.coop.as_ref().and_then(|c| c.flash.as_ref()) else {
+            return Ok(failed(name));
+        };
+        let (rows, keys) = ([1, 80, 2, d as usize], [1, 80, 1, d as usize]);
+        let input = |seed, shape: [usize; 4]| {
+            UnifiedTensor::new(ctx, &values(shape.iter().product(), seed), &shape)
+        };
+        let (q, k) = (input(3, rows), input(4, keys));
+        let (v, grad) = (input(5, keys), input(6, rows));
+        let opts = AttentionOptions {
+            causal: true,
+            ..AttentionOptions::default()
+        };
+        let rope = (10_000.0, 0, None);
+        let overflows = self.coop_f16_overflows(ctx).await?;
+        let (was_on, before) = (self.flash_coop_active(), self.flash_coop_runs());
+        let was_refused = flash.refused(d).swap(false, Relaxed);
         // Safe to toggle on self: every caller outside tests runs the first-use
         // check on a freshly built engine before sharing it.
-        self.set_flash_coop_unchecked(true);
-        self.flash_attention_v2(ctx, &q, &k, &v, &coop, true, 0.0, 0, None);
-        let routed = self.flash_coop_runs().0 > runs;
-        self.set_flash_coop_unchecked(false);
-        self.flash_attention_v2(ctx, &q, &k, &v, &scalar, true, 0.0, 0, None);
+        let run = |on: bool| {
+            self.set_flash_coop_unchecked(on);
+            let stats = UnifiedTensor::empty(ctx, &[1, 2, 80, 2]);
+            let [out, dq, dk, dv] =
+                [rows, rows, keys, keys].map(|shape| UnifiedTensor::empty(ctx, &shape));
+            self.flash_attention_v2_rope_with_stats(
+                ctx,
+                &q,
+                &k,
+                &v,
+                &out,
+                Some(&stats),
+                &opts,
+                rope,
+            );
+            let grads = [&dq, &dk, &dv];
+            self.flash_attention_v2_rope_backward_with_stats(
+                ctx, &q, &k, &v, &out, &grad, grads, &stats, &opts, rope,
+            );
+            [out, dq, dk, dv]
+        };
+        let (coop, plain) = (run(true), run(false));
+        flash.refused(d).store(was_refused, Relaxed);
         self.set_flash_coop_unchecked(was_on && !self.coop_refused());
-        if !routed {
+        if self.flash_coop_runs() != (before.0 + 1, before.1 + 1) {
             return Ok(failed(name));
         }
-        let (err, _) = compare(&coop.to_vec(ctx).await?, &scalar.to_vec(ctx).await?);
+        let mut worst = 0f32;
+        for (coop, plain) in coop.iter().zip(&plain) {
+            let (err, peak) = compare(&coop.to_vec(ctx).await?, &plain.to_vec(ctx).await?);
+            worst = worst.max(err / peak.max(f32::MIN_POSITIVE));
+        }
+        let grown = self
+            .coop_f16_overflows(ctx)
+            .await?
+            .saturating_sub(overflows);
+        if grown > 0 {
+            return Ok(CheckResult {
+                name: format!("{name}, f16 overflows on in-range inputs"),
+                max_abs_err: grown as f32,
+                tolerance: 0.0,
+            });
+        }
         Ok(CheckResult {
             name,
-            max_abs_err: err,
-            tolerance: FLASH_TOLERANCE,
+            max_abs_err: worst,
+            tolerance: ATTENTION_TOLERANCE,
         })
     }
 
@@ -490,8 +557,17 @@ impl ComputeEngine {
                 || (self.coop_refused() && self.flash_coop_configured_enabled()))
     }
 
+    /// The head sizes whose attention kernels [`coop_flash_check`](Self::coop_flash_check) runs.
+    fn flash_heads_to_check(&self) -> Vec<u32> {
+        let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
+        flash
+            .filter(|_| self.should_check_flash_coop())
+            .map(FlashCoop::head_sizes)
+            .unwrap_or_default()
+    }
+
     /// Core f16 cooperative-matrix checks (f16 routed matmul, split-K matmul,
-    /// flash attention when switched on, and zero f16 overflow on in-range inputs).
+    /// attention over pages when switched on, and zero f16 overflow on in-range inputs).
     async fn coop_core_check(&self, ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackError> {
         let before = self.coop_f16_overflows(ctx).await?;
         let mut results = vec![
@@ -502,14 +578,10 @@ impl ComputeEngine {
             self.coop_matmul_check(ctx, (32, 1024, 64), (Some(4), false), "split-K")
                 .await?,
         ];
-        // Both fragment sizes have attention kernels; skip when switched off
-        // (e.g. FERROTENSOR_FLASH_COOP=0).
-        if self.should_check_flash_coop() {
-            results.push(self.coop_flash_check(ctx).await?);
-            if ctx.profile().attends_long_spans_on_matrices() {
-                for d in [64, 128] {
-                    results.extend(self.coop_paged_check(ctx, d).await?);
-                }
+        // Skip when switched off (e.g. FERROTENSOR_FLASH_COOP=0).
+        if self.should_check_flash_coop() && ctx.profile().attends_long_spans_on_matrices() {
+            for d in [64, 128] {
+                results.extend(self.coop_paged_check(ctx, d).await?);
             }
         }
         let grown = self.coop_f16_overflows(ctx).await?.saturating_sub(before);
@@ -566,7 +638,7 @@ impl ComputeEngine {
 
     /// Checks the active cooperative-matrix kernels against the scalar ones: f16
     /// matmuls on the one-pass route (`a @ b` and `a @ b^T`), one with K split,
-    /// flash attention at head size 64 (when switched on), plus 4-bit, 8-bit,
+    /// flash attention for each size of a head (when switched on), plus 4-bit, 8-bit,
     /// and 16x16 4-bit MoE expert rows when quantized cooperative routing is
     /// switched on (including after a first-use check refused it so `info
     /// --check` never hides a failing quantized kernel), and verifies none
@@ -580,6 +652,9 @@ impl ComputeEngine {
             return Ok(Vec::new());
         }
         let mut results = self.coop_core_check(ctx).await?;
+        for d in self.flash_heads_to_check() {
+            results.push(self.coop_flash_check(ctx, d).await?);
+        }
         if self.coop_quant_active() || self.coop_quant_refused() {
             results.extend(self.coop_optional_check(ctx).await?);
         }
@@ -632,13 +707,7 @@ impl ComputeEngine {
             Some(verdict) => verdict,
             None => {
                 let verdict = match pollster::block_on(self.coop_optional_check(ctx)) {
-                    Ok(results) => match results.iter().find(|r| !r.passed()) {
-                        None => Verdict::Pass,
-                        Some(bad) => Verdict::Fail(format!(
-                            "{} differs from the scalar kernel by {} (limit {})",
-                            bad.name, bad.max_abs_err, bad.tolerance
-                        )),
-                    },
+                    Ok(results) => verdict_of(&results),
                     Err(e) => {
                         log::warn!(
                             "optional quantized/MoE cooperative self-check readback failed: {e}; \
@@ -686,19 +755,24 @@ impl ComputeEngine {
         };
         let header = adapter_header(ctx);
         let cached = core_path.and_then(|p| load(p, &header));
+        let attention_path = |d| {
+            let name = format!("coop-attention-{d}-check.txt");
+            core_path.map(|p| p.with_file_name(name))
+        };
+        // Who deletes the file of the core verdict wants everything checked again.
+        let kept = |d| {
+            let path = attention_path(d).filter(|_| cached.is_some())?;
+            load(&path, &header)
+        };
+        let attention = self.flash_heads_to_check().into_iter();
+        let attention: Vec<(u32, Option<Verdict>)> = attention.map(|d| (d, kept(d))).collect();
         let verdict = match cached {
             Some(verdict) => verdict,
             None => {
                 let checked_all_core =
                     !self.flash_coop_available() || self.should_check_flash_coop();
                 let verdict = match pollster::block_on(self.coop_core_check(ctx)) {
-                    Ok(results) => match results.iter().find(|r| !r.passed()) {
-                        None => Verdict::Pass,
-                        Some(bad) => Verdict::Fail(format!(
-                            "{} differs from the scalar kernel by {} (limit {})",
-                            bad.name, bad.max_abs_err, bad.tolerance
-                        )),
-                    },
+                    Ok(results) => verdict_of(&results),
                     Err(e) => {
                         // A readback error says nothing about the kernels, so
                         // nothing is stored; they stay off for this process.
@@ -729,6 +803,29 @@ impl ComputeEngine {
             self.disable_coop();
             return;
         }
+        for (d, kept) in attention {
+            let verdict = kept.unwrap_or_else(|| {
+                match pollster::block_on(self.coop_flash_check(ctx, d)) {
+                    Ok(result) => {
+                        let verdict = verdict_of(&[result]);
+                        if let Some(path) = attention_path(d) {
+                            keep(&path, &header, Some(&verdict), None);
+                        }
+                        verdict
+                    }
+                    // This says nothing about the kernels, so nothing is stored.
+                    Err(e) => Verdict::Fail(format!("its results cannot be read: {e}")),
+                }
+            });
+            if let (Verdict::Fail(why), Some(flash)) = (verdict, &coop.flash) {
+                log::warn!(
+                    "the cooperative-matrix attention for heads of {d} values failed its \
+                     self-check on this adapter and driver ({why}); using the plain attention \
+                     for them."
+                );
+                flash.refused(d).store(true, Relaxed);
+            }
+        }
         // Only run the optional Q4/Q8/MoE self-check at startup when quantized
         // routing is already enabled (e.g. FERROTENSOR_COOP_QUANT=1). Otherwise
         // it runs lazily on first quantized cooperative dispatch.
@@ -741,7 +838,7 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::super::autotune_cache::header_text;
+    use super::super::{autotune_cache::header_text, Coop, Frag};
     use super::*;
 
     fn header() -> String {
@@ -1084,5 +1181,110 @@ mod tests {
         engine.set_flash_coop(false);
         assert!(!engine.flash_coop_active());
         assert!(engine.should_check_flash_coop());
+        assert_eq!(engine.flash_heads_to_check(), [64, 128]);
+    }
+
+    /// One wrong factor in the gradients of one head size: the check finds it although a file of
+    /// an older build says that all is well, keeps the other size on, and remembers it.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn wrong_attention_of_one_head_size_leaves_the_other_and_the_matmuls_on() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(mut engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            eprintln!(
+                "wrong_attention_of_one_head_size_leaves_the_other_and_the_matmuls_on: skipped (adapter {} has 8x8 matrices or no shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+        if engine.flash_coop_available() {
+            eprintln!("wrong_attention_of_one_head_size_leaves_the_other_and_the_matmuls_on: skipped, the wrong kernel is made for software");
+            return;
+        }
+        let h = adapter_header(&ctx);
+        for (wrong, right) in [(128, 64), (64, 128)] {
+            let dir = std::env::temp_dir().join(format!(
+                "ferrotensor-attention-check-{wrong}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let core_path = dir.join(FILE_NAME);
+            write_atomic(&core_path, &render(&h, &Verdict::Pass)).expect("write core pass");
+            let spoilt = |(_, d): (u32, u32), text: String| {
+                let line = "fc_dk[out_off + c] = g.x;";
+                assert!(text.contains(line));
+                if d == wrong {
+                    text.replace(line, "fc_dk[out_off + c] = g.x * 1.1;")
+                } else {
+                    text
+                }
+            };
+            let sound = |_, text: String| text;
+            let kernels: [&dyn Fn((u32, u32), String) -> String; 2] = [&spoilt, &sound];
+            for kernels in kernels {
+                let coop = engine.coop.as_mut().expect("emulated");
+                coop.forced = false;
+                coop.flash = Some(FlashCoop::emulating(&ctx, kernels));
+                engine.coop_first_use_check_with_paths(&ctx, Some(&core_path), None);
+                let flash = engine.coop.as_ref().and_then(|c| c.flash.as_ref());
+                let flash = flash.expect("emulated");
+                assert!(flash.refused(wrong).load(Relaxed), "{wrong}");
+                assert!(!flash.refused(right).load(Relaxed), "{wrong}");
+                assert!(engine.coop_matmul_active() && engine.flash_coop_active());
+            }
+            // The last kernels were right, and only the file spoke against them. `info --check`
+            // runs them all the same, and without the file of the core verdict so does a start.
+            let result = pollster::block_on(engine.coop_flash_check(&ctx, wrong)).expect("check");
+            assert!(result.passed(), "{result:?}");
+            std::fs::remove_file(&core_path).expect("remove core verdict");
+            let coop = engine.coop.as_mut().expect("emulated");
+            coop.flash = Some(FlashCoop::emulating(&ctx, &sound));
+            engine.coop_first_use_check_with_paths(&ctx, Some(&core_path), None);
+            let flash = engine.coop.as_ref().and_then(|c| c.flash.as_ref());
+            assert!(!flash.expect("emulated").refused(wrong).load(Relaxed));
+            std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        }
+    }
+
+    /// The results are right and the counter still grows.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn attention_that_counts_overflows_on_inputs_in_range_fails_its_check() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(mut engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            eprintln!(
+                "attention_that_counts_overflows_on_inputs_in_range_fails_its_check: skipped (adapter {} has 8x8 matrices or no shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+        if engine.flash_coop_available() {
+            eprintln!("attention_that_counts_overflows_on_inputs_in_range_fails_its_check: skipped, the wrong kernel is made for software");
+            return;
+        }
+        let counting = |_, text: String| {
+            let line = "    if (overflow) {\n        atomicAdd(&fc_overflows[0], 1u);\n";
+            assert!(text.contains(line));
+            text.replace(
+                line,
+                &format!("    atomicAdd(&fc_overflows[0], 1u);\n{line}"),
+            )
+        };
+        let flash = FlashCoop::emulating(&ctx, &counting);
+        engine.coop.as_mut().expect("emulated").flash = Some(flash);
+        for d in [64, 128] {
+            let result = pollster::block_on(engine.coop_flash_check(&ctx, d)).expect("check");
+            assert!(!result.passed(), "{result:?}");
+            assert!(result.name.contains("overflows"), "{result:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn attention_is_held_against_the_workgroup_memory_of_the_device() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let coop = Coop::with(&ctx, 160, Frag::Sixteen, false, None);
+        let limit = ctx.device.limits().max_compute_workgroup_storage_size;
+        assert_eq!(coop.flash.expect("attention kernels").room, limit);
     }
 }

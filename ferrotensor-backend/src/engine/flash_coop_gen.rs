@@ -1,10 +1,10 @@
 //! Parameterized WGSL generator for cooperative-matrix FlashAttention
-//! (forward, dQ, and dK/dV for `head_dim = 64`).
+//! (forward, dQ, and dK/dV for heads of 64 and of 128 values).
 //!
 //! Replaces the duplicated `flash_coop.wgsl` (16x16) and `flash_coop8.wgsl`
 //! (8x8) shaders with a single tile-parameterized emitter covering both
 //! 16x16 fragments (`rows = 32` or `64`, Vulkan/DX12) and 8x8 fragments
-//! (`rows = 32`, Apple Metal).
+//! (`rows = 32`, Apple Metal). Heads of 128 run on 16x16 fragments with 32 rows.
 
 use super::coop::Frag;
 use std::fmt::Write as _;
@@ -18,20 +18,26 @@ struct Config {
     br: u32,
     /// Key/value (fwd/dQ) or query (dK/dV) tile rows (`32` for 8x8, `64` for 16x16).
     bc: u32,
+    /// Values of a head.
+    d: u32,
 }
 
 impl Config {
-    fn new(frag: Frag, rows: u32) -> Self {
+    fn new(frag: Frag, rows: u32, head_dim: u32) -> Self {
         match frag {
             Frag::Eight => Self {
                 frag: 8,
                 br: 32,
                 bc: 32,
+                d: head_dim,
             },
             Frag::Sixteen => Self {
                 frag: 16,
                 br: rows,
-                bc: 64,
+                // Two tiles of 64 wider heads do not fit into 48 KiB beside the outputs. Half as
+                // many give a thread the work per tile that it has with heads of 64.
+                bc: if head_dim > 64 { 32 } else { 64 },
+                d: head_dim,
             },
         }
     }
@@ -61,24 +67,42 @@ impl Config {
         self.bc / self.lpr()
     }
 
-    /// Head-dim (64) columns per lane (`64 / lpr`).
+    /// Columns of a head per lane.
     fn nc(self) -> u32 {
-        64 / self.lpr()
+        self.d / self.lpr()
     }
 
-    /// Vec4s per lane for `Delta = dO . O` (`16 / lpr`).
+    /// Vec4s per lane for `Delta = dO . O`.
     fn de(self) -> u32 {
-        16 / self.lpr()
+        self.d / 4 / self.lpr()
     }
 
-    /// Staging items per thread for a `br`-row tile (`br / 16`).
+    /// Staging items (8 values of a row) per thread for a `br`-row tile.
     fn qe(self) -> u32 {
-        self.br / 16
+        self.br * self.d / 1024
     }
 
-    /// Staging items per thread for a `bc`-row tile (`bc / 16`).
+    /// Staging items (8 values of a row) per thread for a `bc`-row tile.
     fn te(self) -> u32 {
-        self.bc / 16
+        self.bc * self.d / 1024
+    }
+
+    /// Stride of the staged f16 rows. The padding keeps rows off the same banks; with it every
+    /// row still starts at a multiple of 16 bytes, which a load of a matrix must.
+    fn sh(self) -> u32 {
+        self.d + 8
+    }
+
+    /// Stride of the f32 scores and outputs, padded like [`sh`](Self::sh).
+    fn sf(self) -> u32 {
+        self.d + 4
+    }
+
+    /// Bytes of the workgroup arrays that [`emit_header`] declares.
+    fn workgroup_bytes(self) -> u32 {
+        let halves = (self.br + 2 * self.bc) * self.sh();
+        let floats = self.br * self.sf() + 128 + self.frag * self.frag + 2 * self.bc;
+        2 * halves + 4 * floats
     }
 
     /// Score-tile column blocks (`bc / frag`) per subgroup (`(bc / frag) / wpr`).
@@ -86,9 +110,9 @@ impl Config {
         (self.bc / self.frag) / self.wpr()
     }
 
-    /// Head-dim (64) column blocks (`64 / frag`) per subgroup.
+    /// Column blocks of a head (`d / frag`) per subgroup.
     fn out_n_blocks(self) -> u32 {
-        (64 / self.frag) / self.wpr()
+        (self.d / self.frag) / self.wpr()
     }
 
     /// Fragment type name for role `role` (`A`, `B`, or `C`) and element type `ty`.
@@ -99,9 +123,10 @@ impl Config {
 
 /// Emits the WGSL source containing `flash_coop_fwd`, `flash_coop_bwd_dq`,
 /// and `flash_coop_bwd_dkdv` for hardware fragment `frag` and `rows` rows per
-/// workgroup (`32` or `64` for 16x16; `32` for 8x8).
-pub(super) fn generate(frag: Frag, rows: u32) -> String {
-    let cfg = Config::new(frag, rows);
+/// workgroup (`32` or `64` for 16x16; `32` for 8x8) and heads of `head_dim` values (`64`, or
+/// `128` with 16x16 and 32 rows).
+pub(super) fn generate(frag: Frag, rows: u32, head_dim: u32) -> String {
+    let cfg = Config::new(frag, rows, head_dim);
     let mut w = String::with_capacity(28_000);
     emit_header(&mut w, cfg);
     emit_fwd(&mut w, cfg);
@@ -110,10 +135,15 @@ pub(super) fn generate(frag: Frag, rows: u32) -> String {
     w
 }
 
+/// Workgroup memory that the kernels [`generate`] writes need at most.
+pub(super) fn workgroup_bytes(frag: Frag, rows: u32, head_dim: u32) -> u32 {
+    Config::new(frag, rows, head_dim).workgroup_bytes()
+}
+
 fn emit_header(w: &mut String, c: Config) {
-    let ta = c.br * 72;
-    let tb = c.bc * 72;
-    let ss = c.br * 68;
+    let ta = c.br * c.sh();
+    let tb = c.bc * c.sh();
+    let ss = c.br * c.sf();
     let zs = c.frag * c.frag;
     let sl = c.bc;
     let _ = write!(
@@ -122,8 +152,8 @@ fn emit_header(w: &mut String, c: Config) {
 enable f16;
 enable wgpu_cooperative_matrix;
 
-const FC_SH: u32 = 72u;
-const FC_SF: u32 = 68u;
+const FC_SH: u32 = {sh}u;
+const FC_SF: u32 = {sf}u;
 const FC_F16_MAX: f32 = 65504.0;
 const FC_NONE: f32 = -3.0e38;
 const FC_NONE_LIMIT: f32 = -1.0e37;
@@ -225,17 +255,21 @@ struct FcPair {{
 }}
 
 fn fc_rot(pos: u32, c4: u32, va: vec4<f32>, vb: vec4<f32>) -> FcPair {{
-    let cs = fc_rot_tab[pos * 16u + c4];
-    let sn = fc_rot_tab[pos * 16u + 8u + c4];
+    let cs = fc_rot_tab[pos * {d4}u + c4];
+    let sn = fc_rot_tab[pos * {d4}u + {d8}u + c4];
     return FcPair(va * cs - vb * sn, va * sn + vb * cs);
 }}
 
 fn fc_inv_rot(pos: u32, d: u32, g1: f32, g2: f32) -> vec2<f32> {{
-    let cs = fc_rot_tab[pos * 16u + d / 4u][d % 4u];
-    let sn = fc_rot_tab[pos * 16u + 8u + d / 4u][d % 4u];
+    let cs = fc_rot_tab[pos * {d4}u + d / 4u][d % 4u];
+    let sn = fc_rot_tab[pos * {d4}u + {d8}u + d / 4u][d % 4u];
     return vec2<f32>(g1 * cs + g2 * sn, g2 * cs - g1 * sn);
 }}
 ",
+        sh = c.sh(),
+        sf = c.sf(),
+        d4 = c.d / 4,
+        d8 = c.d / 8,
         br = c.br,
         bc = c.bc,
         wpr = c.wpr(),
@@ -394,11 +428,12 @@ fn emit_store_accs(w: &mut String, c: Config, acc_prefix: &str) {
     }
 }
 
-/// Emits staging of a pair of `[seq, heads, 64]` tensors (`src1` optionally RoPE-rotated)
+/// Emits staging of a pair of `[seq, heads, d]` tensors (`src1` optionally RoPE-rotated)
 /// into `dst1` and `dst2` in workgroup f16 memory.
 #[allow(clippy::too_many_arguments)]
 fn emit_stage_pair(
     w: &mut String,
+    c: Config,
     indent: &str,
     count_const: &str,
     row0: &str,
@@ -415,19 +450,19 @@ fn emit_stage_pair(
         "\
 {indent}for (var e = 0u; e < {count_const}; e++) {{
 {indent}    let idx = li + e * 128u;
-{indent}    let r = idx / 8u;
-{indent}    let c4 = idx % 8u;
+{indent}    let r = idx / {d8}u;
+{indent}    let c4 = idx % {d8}u;
 {indent}    let row = {row0} + r;
 {indent}    var a_lo = vec4<f32>(0.0);
 {indent}    var a_hi = vec4<f32>(0.0);
 {indent}    var b_lo = vec4<f32>(0.0);
 {indent}    var b_hi = vec4<f32>(0.0);
 {indent}    if (row < {seq_bound}) {{
-{indent}        let base = ((b * {seq_bound} + row) * {heads_expr} + {head_idx}) * 16u + c4;
+{indent}        let base = ((b * {seq_bound} + row) * {heads_expr} + {head_idx}) * {d4}u + c4;
 {indent}        a_lo = {src1}[base];
-{indent}        a_hi = {src1}[base + 8u];
+{indent}        a_hi = {src1}[base + {d8}u];
 {indent}        b_lo = {src2}[base];
-{indent}        b_hi = {src2}[base + 8u];
+{indent}        b_hi = {src2}[base + {d8}u];
 {indent}        if (rope) {{
 {indent}            let rp = fc_rot(row, c4, a_lo, a_hi);
 {indent}            a_lo = rp.a;
@@ -441,11 +476,17 @@ fn emit_stage_pair(
 {indent}    let bh = fc_half(b_hi);
 {indent}    let o = r * FC_SH + c4 * 4u;
 {indent}    {dst1}[o] = al.x; {dst1}[o + 1u] = al.y; {dst1}[o + 2u] = al.z; {dst1}[o + 3u] = al.w;
-{indent}    {dst1}[o + 32u] = ah.x; {dst1}[o + 33u] = ah.y; {dst1}[o + 34u] = ah.z; {dst1}[o + 35u] = ah.w;
+{indent}    {dst1}[o + {h0}u] = ah.x; {dst1}[o + {h1}u] = ah.y; {dst1}[o + {h2}u] = ah.z; {dst1}[o + {h3}u] = ah.w;
 {indent}    {dst2}[o] = bl.x; {dst2}[o + 1u] = bl.y; {dst2}[o + 2u] = bl.z; {dst2}[o + 3u] = bl.w;
-{indent}    {dst2}[o + 32u] = bh.x; {dst2}[o + 33u] = bh.y; {dst2}[o + 34u] = bh.z; {dst2}[o + 35u] = bh.w;
+{indent}    {dst2}[o + {h0}u] = bh.x; {dst2}[o + {h1}u] = bh.y; {dst2}[o + {h2}u] = bh.z; {dst2}[o + {h3}u] = bh.w;
 {indent}}}
-"
+",
+        d8 = c.d / 8,
+        d4 = c.d / 4,
+        h0 = c.d / 2,
+        h1 = c.d / 2 + 1,
+        h2 = c.d / 2 + 2,
+        h3 = c.d / 2 + 3,
     );
 }
 
@@ -479,15 +520,15 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     var overflow = false;
     for (var e = 0u; e < FC_QE; e++) {{
         let idx = li + e * 128u;
-        let r = idx / 8u;
-        let c4 = idx % 8u;
+        let r = idx / {d8}u;
+        let c4 = idx % {d8}u;
         let row = qb * FC_BR + r;
         var lo = vec4<f32>(0.0);
         var hi = vec4<f32>(0.0);
         if (row < p.seq_q) {{
-            let base = ((b * p.seq_q + row) * p.num_heads + h) * 16u + c4;
+            let base = ((b * p.seq_q + row) * p.num_heads + h) * {d4}u + c4;
             lo = fc_q[base];
-            hi = fc_q[base + 8u];
+            hi = fc_q[base + {d8}u];
             if (rope) {{
                 let rp = fc_rot(row, c4, lo, hi);
                 lo = rp.a;
@@ -499,12 +540,18 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         let hh = fc_half(hi);
         let o = r * FC_SH + c4 * 4u;
         fc_ta[o] = hl.x; fc_ta[o + 1u] = hl.y; fc_ta[o + 2u] = hl.z; fc_ta[o + 3u] = hl.w;
-        fc_ta[o + 32u] = hh.x; fc_ta[o + 33u] = hh.y; fc_ta[o + 34u] = hh.z; fc_ta[o + 35u] = hh.w;
+        fc_ta[o + {h0}u] = hh.x; fc_ta[o + {h1}u] = hh.y; fc_ta[o + {h2}u] = hh.z; fc_ta[o + {h3}u] = hh.w;
     }}
     workgroupBarrier();
-"
+",
+        d8 = c.d / 8,
+        d4 = c.d / 4,
+        h0 = c.d / 2,
+        h1 = c.d / 2 + 1,
+        h2 = c.d / 2 + 2,
+        h3 = c.d / 2 + 3,
     );
-    emit_load_a(w, c, "    ", "fq", "fc_ta", 64);
+    emit_load_a(w, c, "    ", "fq", "fc_ta", c.d);
     let _ = write!(
         w,
         "\
@@ -524,6 +571,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     );
     emit_stage_pair(
         w,
+        c,
         "        ",
         "FC_TE",
         "k0",
@@ -536,7 +584,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         "fc_tc",
     );
     let _ = writeln!(w, "        workgroupBarrier();");
-    emit_tile_product(w, c, "fq", "fc_tb", 64, c.score_n_blocks(), true);
+    emit_tile_product(w, c, "fq", "fc_tb", c.d, c.score_n_blocks(), true);
     let _ = write!(
         w,
         "\
@@ -586,7 +634,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     var l = 0.0;
     for (var k = 0u; k < FC_LPR; k++) {{ l += fc_pm[gb + k]; }}
     if (i < p.seq_q) {{
-        let ob = ((b * p.seq_q + i) * p.num_heads + h) * 64u;
+        let ob = ((b * p.seq_q + i) * p.num_heads + h) * {d}u;
         for (var e = 0u; e < FC_NC; e++) {{
             fc_out[ob + FC_LPR * e + q] = select(0.0, o_acc[e] / l, l > 0.0);
         }}
@@ -597,10 +645,11 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     storageBarrier();
     if (overflow) {{
         atomicAdd(&fc_overflows[0], 1u);
-        fc_out[((b * p.seq_q + qb * FC_BR) * p.num_heads + h) * 64u] = bitcast<f32>(0x7fc00000u);
+        fc_out[((b * p.seq_q + qb * FC_BR) * p.num_heads + h) * {d}u] = bitcast<f32>(0x7fc00000u);
     }}
 }}
-"
+",
+        d = c.d,
     );
 }
 
@@ -637,7 +686,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     var overflow = false;
     var dsum = 0.0;
     if (i < p.seq_q) {{
-        let ob4 = ((b * p.seq_q + i) * p.num_heads + h) * 16u;
+        let ob4 = ((b * p.seq_q + i) * p.num_heads + h) * {d4}u;
         for (var e = 0u; e < FC_DE; e++) {{
             let c4 = q * FC_DE + e;
             dsum += dot(fc_o4[ob4 + c4], fc_do[ob4 + c4]);
@@ -658,10 +707,12 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         fc_sl[rl] = lse;
         fc_sd[rl] = del;
     }}
-"
+",
+        d4 = c.d / 4,
     );
     emit_stage_pair(
         w,
+        c,
         "    ",
         "FC_QE",
         "qb * FC_BR",
@@ -674,8 +725,8 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         "fc_tb",
     );
     let _ = writeln!(w, "    workgroupBarrier();");
-    emit_load_a(w, c, "    ", "fq", "fc_ta", 64);
-    emit_load_a(w, c, "    ", "fg", "fc_tb", 64);
+    emit_load_a(w, c, "    ", "fq", "fc_ta", c.d);
+    emit_load_a(w, c, "    ", "fg", "fc_tb", c.d);
     let _ = writeln!(w, "    workgroupBarrier();");
     emit_zero_accs(w, c, "dq");
     let _ = write!(
@@ -693,6 +744,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     );
     emit_stage_pair(
         w,
+        c,
         "        ",
         "FC_TE",
         "k0",
@@ -705,7 +757,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         "fc_tc",
     );
     let _ = writeln!(w, "        workgroupBarrier();");
-    emit_tile_product(w, c, "fq", "fc_tb", 64, c.score_n_blocks(), true);
+    emit_tile_product(w, c, "fq", "fc_tb", c.d, c.score_n_blocks(), true);
     let _ = write!(
         w,
         "\
@@ -722,7 +774,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
 ",
         ns = c.ns(),
     );
-    emit_tile_product(w, c, "fg", "fc_tc", 64, c.score_n_blocks(), true);
+    emit_tile_product(w, c, "fg", "fc_tc", c.d, c.score_n_blocks(), true);
     let _ = write!(
         w,
         "\
@@ -751,13 +803,13 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         "\
     workgroupBarrier();
     if (i < p.seq_q) {{
-        let ob = ((b * p.seq_q + i) * p.num_heads + h) * 64u;
+        let ob = ((b * p.seq_q + i) * p.num_heads + h) * {d}u;
         if (rope) {{
             for (var e = 0u; e < FC_NC / 2u; e++) {{
                 let c = FC_LPR * e + q;
-                let g = fc_inv_rot(i, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + 32u]);
+                let g = fc_inv_rot(i, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + {h}u]);
                 fc_dq[ob + c] = g.x;
-                fc_dq[ob + c + 32u] = g.y;
+                fc_dq[ob + c + {h}u] = g.y;
             }}
         }} else {{
             for (var e = 0u; e < FC_NC; e++) {{
@@ -768,10 +820,12 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     storageBarrier();
     if (overflow) {{
         atomicAdd(&fc_overflows2[0], 1u);
-        fc_dq[((b * p.seq_q + qb * FC_BR) * p.num_heads + h) * 64u] = bitcast<f32>(0x7fc00000u);
+        fc_dq[((b * p.seq_q + qb * FC_BR) * p.num_heads + h) * {d}u] = bitcast<f32>(0x7fc00000u);
     }}
 }}
-"
+",
+        d = c.d,
+        h = c.d / 2,
     );
 }
 
@@ -803,6 +857,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     let _ = writeln!(w, "    var overflow = false;");
     emit_stage_pair(
         w,
+        c,
         "    ",
         "FC_QE",
         "k0",
@@ -815,8 +870,8 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         "fc_tb",
     );
     let _ = writeln!(w, "    workgroupBarrier();");
-    emit_load_a(w, c, "    ", "fk", "fc_ta", 64);
-    emit_load_a(w, c, "    ", "fv", "fc_tb", 64);
+    emit_load_a(w, c, "    ", "fk", "fc_ta", c.d);
+    emit_load_a(w, c, "    ", "fv", "fc_tb", c.d);
     let _ = writeln!(w, "    workgroupBarrier();");
     emit_zero_accs(w, c, "dk");
     emit_zero_accs(w, c, "dv");
@@ -831,6 +886,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     );
     emit_stage_pair(
         w,
+        c,
         "        ",
         "FC_TE",
         "q0",
@@ -859,7 +915,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         workgroupBarrier();
 "
     );
-    emit_tile_product(w, c, "fk", "fc_tb", 64, c.score_n_blocks(), true);
+    emit_tile_product(w, c, "fk", "fc_tb", c.d, c.score_n_blocks(), true);
     let _ = write!(
         w,
         "\
@@ -879,7 +935,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     );
     emit_load_a(w, c, "        ", "fp", "fc_ta", c.bc);
     emit_accum_product(w, c, "dv", "fp", "fc_tc", c.bc);
-    emit_tile_product(w, c, "fv", "fc_tc", 64, c.score_n_blocks(), true);
+    emit_tile_product(w, c, "fv", "fc_tc", c.d, c.score_n_blocks(), true);
     let _ = write!(
         w,
         "\
@@ -901,9 +957,10 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         workgroupBarrier();
     }}
 
-    var out_off = ((b * p.seq_k + kr) * p.num_heads + h) * 64u;
-    if (p.dkv_direct == 1u) {{ out_off = ((b * p.seq_k + kr) * p.num_kv_heads + kvh) * 64u; }}
-"
+    var out_off = ((b * p.seq_k + kr) * p.num_heads + h) * {d}u;
+    if (p.dkv_direct == 1u) {{ out_off = ((b * p.seq_k + kr) * p.num_kv_heads + kvh) * {d}u; }}
+",
+        d = c.d,
     );
     emit_store_accs(w, c, "dk");
     let _ = write!(
@@ -914,9 +971,9 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         if (rope) {{
             for (var e = 0u; e < FC_NC / 2u; e++) {{
                 let c = FC_LPR * e + q;
-                let g = fc_inv_rot(kr, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + 32u]);
+                let g = fc_inv_rot(kr, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + {h}u]);
                 fc_dk[out_off + c] = g.x;
-                fc_dk[out_off + c + 32u] = g.y;
+                fc_dk[out_off + c + {h}u] = g.y;
             }}
         }} else {{
             for (var e = 0u; e < FC_NC; e++) {{
@@ -925,7 +982,8 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         }}
     }}
     workgroupBarrier();
-"
+",
+        h = c.d / 2,
     );
     emit_store_accs(w, c, "dv");
     let _ = write!(
@@ -940,11 +998,12 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     storageBarrier();
     if (overflow) {{
         atomicAdd(&fc_overflows2[0], 1u);
-        var first = ((b * p.seq_k + k0) * p.num_heads + h) * 64u;
-        if (p.dkv_direct == 1u) {{ first = ((b * p.seq_k + k0) * p.num_kv_heads + kvh) * 64u; }}
+        var first = ((b * p.seq_k + k0) * p.num_heads + h) * {d}u;
+        if (p.dkv_direct == 1u) {{ first = ((b * p.seq_k + k0) * p.num_kv_heads + kvh) * {d}u; }}
         fc_dk[first] = bitcast<f32>(0x7fc00000u);
     }}
 }}
-"
+",
+        d = c.d,
     );
 }

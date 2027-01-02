@@ -68,7 +68,7 @@ fn between<'a>(line: &'a str, open: &str, close: &str) -> &'a str {
 }
 
 /// `src`, a kernel of [`Frag::Sixteen`], without cooperative matrices.
-pub(super) fn emulated(src: &str) -> String {
+pub(in crate::engine) fn emulated(src: &str) -> String {
     let mut fragments: HashMap<&str, Fragment<'_>> = HashMap::new();
     let mut out = String::with_capacity(src.len() * 2);
     for line in src.lines() {
@@ -76,8 +76,8 @@ pub(super) fn emulated(src: &str) -> String {
         if trimmed == "enable wgpu_cooperative_matrix;" {
             continue;
         }
-        if trimmed.starts_with("var acc") && trimmed.contains("coopLoadT<") {
-            // The accumulators start as the zeros of `cs`.
+        if trimmed.starts_with("var ") && trimmed.contains(" = coopLoadT<") {
+            // The accumulators start as zeros.
             let name = between(trimmed, "var ", " = coopLoadT");
             out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
         } else if trimmed.starts_with("let zero = coopLoad<") {
@@ -91,6 +91,28 @@ pub(super) fn emulated(src: &str) -> String {
                 trimmed.contains("coopLoadT<"),
             );
             fragments.insert(name, fragment);
+        } else if trimmed.starts_with("let f") && trimmed.contains(" = coopLoadT<") {
+            // The attention kernels keep these while other values take their place in memory.
+            let name = between(trimmed, "let ", " = coopLoadT");
+            let at = between(trimmed, "(&", "], ");
+            let fragment = Fragment::at(src, at, between(trimmed, "], ", ");"), true);
+            out.push_str(&format!(
+                "    var {name} = array<f32, 256>();
+    if (li % 32u == 0u) {{
+      for (var er = 0u; er < 16u; er++) {{
+        for (var ec = 0u; ec < 16u; ec++) {{ {name}[er * 16u + ec] = f32({}); }}
+      }}
+    }}\n",
+                fragment.element("er", "ec"),
+            ));
+            let kept = Fragment {
+                array: name,
+                vec4s: false,
+                first: "0u",
+                stride: "16u",
+                row_major: true,
+            };
+            fragments.insert(name, kept);
         } else if trimmed.contains("coopMultiplyAdd(") {
             let acc = trimmed.split(' ').next().unwrap_or_default();
             let mut names = between(trimmed, "coopMultiplyAdd(", ")").split(", ");
@@ -159,7 +181,7 @@ impl Coop {
         coop.quant = std::sync::atomic::AtomicBool::new(quant_env.unwrap_or(false));
         // Emulated test engines skip the on-disk self-check cache.
         coop.quant_checked = std::sync::atomic::AtomicBool::new(true);
-        // The attention kernels have no emulation.
+        // A test of attention puts `FlashCoop::emulating` here.
         coop.flash = None;
         // The plans of a discrete GPU are the ones to check.
         coop.tuned = true;

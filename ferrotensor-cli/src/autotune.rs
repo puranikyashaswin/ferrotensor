@@ -2,7 +2,7 @@
 
 use crate::plan::{self, Checkpointing, LengthProfile, ModelShape, Pinned, TrainConfig};
 use crate::tune::{
-    apply_flash_choice, env_is_set, env_lookup, resolve_default_flash_choice,
+    apply_flash_choice, env_is_set, env_lookup, flash_calibration, resolve_default_flash_choice,
     resolve_default_fuse_choice, FlashChoice,
 };
 use crate::{unmet, Result, TrainArgs, MIB};
@@ -210,7 +210,8 @@ fn make_plan_candidate(
         .and_then(|kv| shape.n_heads.checked_add(kv))
         .and_then(|heads| heads.checked_mul(shape.head_dim))?;
     let fuse = resolve_default_fuse_choice(get_env, rows, gate_up_width, calibration);
-    let flash = resolve_default_flash_choice(get_env, flash_default_on, coop_refused, calibration);
+    let flash_cal = flash_calibration(calibration, shape.head_dim);
+    let flash = resolve_default_flash_choice(get_env, flash_default_on, coop_refused, flash_cal);
     let effective_flash_rows = if !flash.coop {
         0
     } else if flash.rows != 0 {
@@ -1340,6 +1341,34 @@ mod tests {
         assert_eq!(b1.flash_rows, 0);
         assert_eq!(b1.flash_choice().rows, 0);
         assert!(b1.flash_choice().calibrated.is_some());
+
+        // Probe 4 ran heads of 64: what it found does not bind a model with others.
+        let mut slow = cal.clone();
+        slow.attention_fusion.flash_coop_preferred = Some(false);
+        slow.attention_fusion.flash_coop_wrong_rows = vec![32, 64];
+        for (head_dim, on) in [(64, false), (128, true)] {
+            let shape = ModelShape {
+                head_dim,
+                ..shape.clone()
+            };
+            let cands = build_plan_candidates_for_engine(
+                &shape,
+                &default_cfg,
+                16_000,
+                Pinned::default(),
+                None,
+                Some(&slow),
+                4,
+                true,
+                false,
+                &|_| None,
+            );
+            assert!(!cands.is_empty());
+            for c in &cands {
+                assert_eq!(c.flash_coop, on, "heads of {head_dim}");
+                assert!(c.flash_choice().calibrated.is_none());
+            }
+        }
 
         let env_force = |name: &str| match name {
             FLASH_COOP_ENV => Some("1".to_owned()),

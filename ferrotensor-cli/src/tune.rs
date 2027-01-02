@@ -267,6 +267,15 @@ pub(crate) fn apply_flash_choice(engine: &ComputeEngine, choice: &FlashChoice) {
     engine.set_flash_rows(choice.rows);
 }
 
+/// What of `cal` binds the attention of heads of `head_dim` values: probe 4 runs heads of 64 and
+/// says nothing about others.
+pub(crate) fn flash_calibration(
+    cal: Option<&HardwareCalibration>,
+    head_dim: usize,
+) -> Option<&HardwareCalibration> {
+    cal.filter(|_| head_dim == 64)
+}
+
 pub(crate) fn apply_calibrated_flash(engine: &ComputeEngine, cal: Option<&HardwareCalibration>) {
     if engine.coop_refused() {
         engine.set_calibrated_attention(None);
@@ -449,7 +458,7 @@ fn print_tune_summary(
     };
     let qkv_min = format_qkv_min_label(af);
     let gu = format_gate_up_labels(af);
-    println!("\nProbe 4: Attention & Projection Fusion\n  flash_rows:     {flash_label} (coop preferred: {coop_pref})\n  qkv_fuse_min:   {qkv_min}\n  gate_up_max_w:  {}",
+    println!("\nProbe 4: Attention & Projection Fusion\n  flash_rows:     {flash_label} (heads of 64, coop preferred: {coop_pref})\n  qkv_fuse_min:   {qkv_min}\n  gate_up_max_w:  {}",
         gu.join(", "));
 }
 

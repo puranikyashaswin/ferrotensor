@@ -67,15 +67,18 @@ pub(super) fn source(d: usize) -> String {
 
 impl ComputeEngine {
     /// The kernel for the long spans of [`PagedRows`] with heads of `d` values against an f16
-    /// cache. It is on where the cooperative attention of a cache in one piece is: the same
-    /// environment variable, self-check and guard against overflow switch both.
+    /// cache. The environment variable, a calibration and the guard against overflow switch it
+    /// together with the cooperative attention of a cache in one piece. Its first-use check is its
+    /// own, [`coop_paged_check`](Self::coop_paged_check): a failure of the other leaves it on.
     pub(in crate::engine) fn paged_coop_kernel(
         &self,
         ctx: &WgpuContext,
         d: usize,
     ) -> Option<Arc<Kernel>> {
         let fits = WORKGROUP_BYTES <= self.small_m_max_bytes;
-        if !fits || !self.coop_sixteen() || !self.flash_coop_active() {
+        let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
+        let allowed = flash.is_some_and(|flash| flash.allows_heads_of(d as u32));
+        if !fits || !self.coop_sixteen() || !allowed {
             return None;
         }
         let build = || {

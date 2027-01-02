@@ -35,12 +35,19 @@ const MAX_BATCH: usize = 128;
 const FIRST_WAIT: usize = 64;
 const LONGEST_WAIT: usize = 4096;
 const MIB: u64 = 1024 * 1024;
-/// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
+/// Pieces of a lone prompt that the single cache takes in itself where attention runs on 16x16
+/// cooperative matrices, but not for the model's heads. Reading faster on the pages pays
 /// for the slower words of a reply of 500 tokens from 3,574 missing tokens on with Qwen3-8B on an
 /// L40S, and from about 4,000 where the single cache need not grow for them; from 3,069 on an H100
 /// NVL and, with 4-bit weights, from 3,066 on an A10G. Measured before the pages had attention on
 /// cooperative matrices, which makes them pay earlier.
 const SINGLE_PIECES: usize = 4;
+/// The same where that attention takes the model's heads and they have 128 values. A reply of 500
+/// tokens on an H100 NVL, prompt and all: Qwen3 0.6B takes 3.8 s with 15,607 tokens in the single
+/// cache and 3.7 to 4.5 on the pages, and with 21,812 it takes 5.8 to 6.4 and 5.0 to 6.2. SmolLM3
+/// 3B takes 5.4 s (6.5 once) and 6.1 to 6.5 with 15,146 tokens, and 10.3 to 10.7 and 9.6 to 9.9
+/// with 21,031. Not timed: Qwen3-8B and longer prompts.
+const SINGLE_PIECES_HEADS_OF_128: usize = 16;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
 const BUSY: &str = "the server is busy; try again";
@@ -735,18 +742,26 @@ impl<'a> Floor<'a> {
         }
     }
 
-    /// Whether the prompt of a client that is alone runs on the single cache. Where attention runs
-    /// on 16x16 cooperative matrices, but not for the model's heads, the pages take a long
-    /// prompt in faster. What they would read again of it counts against that.
+    /// Whether the prompt of a client that is alone runs on the single cache. The pages take a
+    /// long one in faster (see [`single_pieces`]). What they would read again of it counts against
+    /// that.
     fn runs_on_single(&self, prompt: &[u32]) -> bool {
-        let lacks = |s: &LayerShape| self.base.engine.lacks_coop_attention(s.head_dim);
-        let slow = self.model.layer_shapes().is_ok_and(|s| s.iter().any(lacks));
+        let engine = &self.base.engine;
+        let pieces =
+            |s: &LayerShape| single_pieces(s.head_dim, engine.coop_attention_takes(s.head_dim));
+        let shapes = self.model.layer_shapes().unwrap_or_default();
+        let pieces = shapes.iter().filter_map(pieces).min();
         #[cfg(test)]
-        let slow = slow || self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
+        let slow = self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
+        #[cfg(test)]
+        let pieces = if slow { Some(SINGLE_PIECES) } else { pieces };
+        let Some(pieces) = pieces else {
+            return true;
+        };
         let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
         let pages_lack = prompt.len() - self.cache.book().kept_tokens(prompt);
-        let border = SINGLE_PIECES * self.cache.limits().chunk;
-        !slow || here <= border || 2 * here <= border + pages_lack
+        let border = pieces * self.cache.limits().chunk;
+        here <= border || 2 * here <= border + pages_lack
     }
 
     fn run_solo(
@@ -1248,6 +1263,17 @@ fn answers(probe: std::result::Result<bool, GpuFault>) -> bool {
     probe.unwrap_or_else(|fault| fault.memory_refused)
 }
 
+/// Pieces of a lone prompt that the single cache takes in itself when the heads have `head_dim`
+/// values, `None` for a prompt of any length. `takes` is the answer of
+/// [`ComputeEngine::coop_attention_takes`] for them.
+fn single_pieces(head_dim: usize, takes: Option<bool>) -> Option<usize> {
+    match (takes?, head_dim) {
+        (false, _) => Some(SINGLE_PIECES),
+        (true, 128) => Some(SINGLE_PIECES_HEADS_OF_128),
+        (true, _) => None,
+    }
+}
+
 fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
     let cap = chunk.min(max_rows.saturating_sub(replies));
     let beside = BESIDE_REPLIES - replies.min(BESIDE_REPLIES / 2);
@@ -1583,6 +1609,17 @@ mod tests {
         assert!(np[1].contains("--cache-gb") && !np[1].contains("--vram-mib"));
         assert_eq!(p.notes(Some(g), 1024, 4096, false).len(), 1);
         assert_eq!(p.notes(None, 4096, 4096, true).len(), 1);
+    }
+
+    #[test]
+    fn a_lone_prompt_goes_to_the_pages_by_the_heads_and_their_attention() {
+        let border = |heads, takes| single_pieces(heads, takes).map(|n| n * PROMPT_CHUNK);
+        assert_eq!(border(128, Some(true)), Some(16_384));
+        assert_eq!(border(128, Some(false)), Some(4096));
+        assert_eq!(border(96, Some(false)), Some(4096));
+        // Heads of 64 stay, and so does every model where no attention runs on such matrices.
+        assert_eq!(border(64, Some(true)), None);
+        assert_eq!([64, 96, 128].map(|heads| border(heads, None)), [None; 3]);
     }
 
     #[test]
