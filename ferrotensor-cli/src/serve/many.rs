@@ -65,10 +65,15 @@ impl MemPlan {
     fn line(self, free: u64, assumed: bool) -> String {
         let m = |b: u64| b as f64 / MIB as f64;
         let (w, c, p) = (m(self.weights), m(self.copies), m(self.pages));
-        let (s, po, r) = (m(self.solo), m(self.pool), m(self.reserve));
+        let (po, r) = (m(self.pool), m(self.reserve));
+        let solo = if self.has_single() {
+            format!(" + solo cache {:.0} MiB", m(self.solo))
+        } else {
+            String::new()
+        };
         let (t, f) = (m(self.total()), m(free));
         let k = if assumed { "assumed" } else { "free at start" };
-        format!("memory: weights {w:.0} MiB + split copies {c:.0} MiB + pages {p:.0} MiB + solo cache {s:.0} MiB + pool {po:.0} MiB + reserve {r:.0} MiB = {t:.0} MiB ({k} {f:.0} MiB)")
+        format!("memory: weights {w:.0} MiB + split copies {c:.0} MiB + pages {p:.0} MiB{solo} + pool {po:.0} MiB + reserve {r:.0} MiB = {t:.0} MiB ({k} {f:.0} MiB)")
     }
     fn notes(self, want: Option<u64>, pctx: usize, ctx: usize, assumed: bool) -> Vec<String> {
         let gb = self.pages as f64 / 1e9;
@@ -82,11 +87,27 @@ impl MemPlan {
             ));
         }
         let mut m = format!("cache:  up to {gb:.2} GB, batched conversations up to {pctx} tokens");
-        if pctx < ctx {
+        if pctx < ctx && self.has_single() {
             m += &format!(" (longer prompts up to {ctx} run alone; {flag} makes room for more)");
         }
         out.push(m);
         out
+    }
+
+    /// Whether any conversation at all can run on a single cache.
+    fn has_single(self) -> bool {
+        self.solo_pos_without_pages > 0
+    }
+
+    /// What makes room for longer conversations when the pages have to hold them. An option that
+    /// holds the memory down comes first, `--vram-mib` also where its size is a guess.
+    fn more_room(self, want: Option<u64>, vram_mib: bool, q4: bool) -> &'static str {
+        match want {
+            Some(bytes) if bytes <= self.pages => "a larger --cache-gb makes room for more",
+            _ if vram_mib => "a larger --vram-mib makes room for more",
+            _ if !q4 => "--q4-weights makes room for more",
+            _ => "a GPU with more free memory has room for more",
+        }
     }
 }
 
@@ -107,7 +128,8 @@ fn solo_held(layers: &[u64], block: u64, n: usize) -> u64 {
     of(block).max(of(block / 2))
 }
 
-/// Splits GPU memory across weights, split copies, KV pages, solo cache, pool, and reserve.
+/// Splits GPU memory across weights, split copies, KV pages, solo cache, pool, and reserve. The
+/// solo cache holds at most `ctx` positions, 0 for a model without one.
 #[expect(clippy::too_many_arguments, reason = "memory budget inputs")]
 fn plan_memory(
     free: u64,
@@ -152,12 +174,59 @@ fn solo_tok(sh: &[LayerShape], f16: bool, mut ok: impl FnMut(&LayerShape) -> boo
     sh.iter().map(f).sum()
 }
 
+/// What the server needs of a loaded model, whatever its family.
+pub(super) struct Served<'a> {
+    pub(super) ctx: &'a Arc<WgpuContext>,
+    pub(super) engine: &'a ComputeEngine,
+    pub(super) tokenizer: &'a Tokenizer,
+    /// A built-in template; `None` for the one that the tokenizer holds.
+    pub(super) template: Option<ChatTemplate>,
+    pub(super) model: &'a dyn PagedModel,
+    /// The model for the single cache of a client that is alone. Without one that client runs on
+    /// the pages like all others.
+    pub(super) single: Option<(&'a Loaded, &'a Lfm2Model)>,
+    pub(super) vocab: usize,
+    /// The longest conversation the model takes.
+    pub(super) context: usize,
+    /// The tokens that end a reply.
+    pub(super) stop: Vec<u32>,
+    /// Whether weights are stored in 4 bits already.
+    pub(super) q4: bool,
+}
+
+impl<'a> Served<'a> {
+    /// A model that also has the single cache.
+    fn with_single(
+        base: &'a Loaded,
+        model: &'a Lfm2Model,
+        template: Option<ChatTemplate>,
+        max_context: usize,
+    ) -> Self {
+        let (tokenizer, config) = (&base.tokenizer, &base.config);
+        let prompt = match template {
+            Some(t) => Prompt::for_template(tokenizer, config, t, Vec::new()),
+            None => Prompt::for_model_chat(tokenizer, config, Vec::new()),
+        };
+        Self {
+            ctx: &base.ctx,
+            engine: &base.engine,
+            tokenizer,
+            template,
+            model,
+            single: Some((base, model)),
+            vocab: model.vocab_size().unwrap_or(config.vocab_size),
+            context: config.max_position_embeddings.unwrap_or(max_context),
+            stop: prompt.stop,
+            q4: base.q4.is_some(),
+        }
+    }
+}
+
 type Opened = (Conversations, MemPlan, usize, usize);
 
 #[expect(clippy::too_many_arguments, reason = "paged KV cache sizing inputs")]
 fn open_cache(
-    base: &Loaded,
-    model: &Lfm2Model,
+    served: &Served<'_>,
     free: u64,
     weights: u64,
     want: Option<u64>,
@@ -166,14 +235,27 @@ fn open_cache(
     shared: bool,
     assumed: bool,
 ) -> std::result::Result<Opened, String> {
+    let (model, eng, g) = (served.model, served.engine, served.ctx);
     let (sh, f16) = (model.layer_shapes()?, kv_dt == KvCacheDtype::F16);
-    let (eng, g) = (&base.engine, &base.ctx);
     let ok = |s: &LayerShape| eng.kv_cache_f16_ready(g, (s.heads, s.kv_heads, s.head_dim));
     let mut layers: Vec<u64> = sh.chunks(1).map(|s| solo_tok(s, f16, ok)).collect();
     layers.sort_unstable();
-    let (copies, block) = (model.paged_split_copy_bytes(), g.largest_block());
+    let (copies, longest_single) = match served.single {
+        Some((_, model)) => (model.paged_split_copy_bytes(), ctx),
+        None => (0, 0),
+    };
+    let block = g.largest_block();
     let held = |n| solo_held(&layers, block, n);
-    let plan = plan_memory(free, weights, copies, want, &held, ctx, shared, assumed);
+    let plan = plan_memory(
+        free,
+        weights,
+        copies,
+        want,
+        &held,
+        longest_single,
+        shared,
+        assumed,
+    );
     let (mr, mo) = step_row_limits(model, &sh, g);
     let lim = CacheLimits {
         bytes: plan.pages,
@@ -206,6 +288,18 @@ pub(super) fn try_run(
     defaults: Defaults,
     listener: TcpListener,
 ) -> Result<Option<(TcpListener, Defaults, String)>> {
+    let served = Served::with_single(base, model, template, args.max_context);
+    run(args, &served, name, defaults, listener)
+}
+
+/// [`try_run`] for a model of any family.
+pub(super) fn run(
+    args: &ServeArgs,
+    base: &Served<'_>,
+    name: &str,
+    defaults: Defaults,
+    listener: TcpListener,
+) -> Result<Option<(TcpListener, Defaults, String)>> {
     let weights = base.ctx.memory().live_bytes();
     let ad = list_adapters().into_iter().find(|a| a.selected);
     let shared = ad.as_ref().is_some_and(plan::shares_system_memory);
@@ -228,33 +322,39 @@ pub(super) fn try_run(
     } else {
         nv_free.map_or(cap, |f| (weights + f * MIB).min(cap))
     };
-    let (cfg, kv_dt) = (&base.config, args.kv_cache.dtype());
-    let ctx = cfg.max_position_embeddings.unwrap_or(args.max_context);
+    let (ctx, kv_dt) = (base.context, args.kv_cache.dtype());
     let want = args.cache_gb.map(|g| (g * 1e9) as u64);
-    let r = open_cache(
-        base, model, free, weights, want, ctx, kv_dt, shared, assumed,
-    );
+    let r = open_cache(base, free, weights, want, ctx, kv_dt, shared, assumed);
     let (cache, plan, mr, mo) = match r {
         Ok(v) => v,
         Err(reason) => return Ok(Some((listener, defaults, reason))),
     };
     base.ctx.pool.set_max_pooled_bytes(plan.pool);
     let paged_ctx = cache.limits().context;
-    let stop = match template {
-        Some(t) => Prompt::for_template(&base.tokenizer, cfg, t, Vec::new()).stop,
-        None => Prompt::for_model_chat(&base.tokenizer, cfg, Vec::new()).stop,
+    // A longer conversation runs on the single cache, where the model has one.
+    let (limit, more_room) = match base.single {
+        Some(_) => (ctx, None),
+        None => {
+            let given = assumed || vram_mib.is_some();
+            let how = plan.more_room(want, given, base.q4);
+            (paged_ctx, (paged_ctx < ctx).then_some(how))
+        }
     };
     let solo = SoloState::new(kv_dt, plan.solo_pos, plan.solo_pos_without_pages, ctx);
-    let (tok, to) = (&base.tokenizer, Duration::from_secs(args.request_timeout));
-    let vocab = model.vocab_size().unwrap_or(cfg.vocab_size);
-    let (desk, asks) = Desk::new(tok, template, ctx, vocab, MANY_QUEUE_DEPTH, name);
-    let mut floor = Floor::new(base, model, cache, solo, stop, to, mr, mo);
+    let (tok, to) = (base.tokenizer, Duration::from_secs(args.request_timeout));
+    let (depth, vocab) = (MANY_QUEUE_DEPTH, base.vocab);
+    let (mut desk, asks) = Desk::new(tok, base.template, limit, vocab, depth, name);
+    desk.more_room = more_room;
+    let mut floor = Floor::new(base, cache, solo, to, mr, mo);
     let addr = listener.local_addr()?;
     let (_, _, acc) = start_listener(listener, name.to_owned(), defaults, Some(desk))?;
     eprintln!("{}", plan.line(free, assumed));
     plan.notes(want, paged_ctx, ctx, assumed)
         .iter()
         .for_each(|l| eprintln!("{l}"));
+    if let Some(how) = more_room {
+        eprintln!("note:   longer conversations are refused; {how}");
+    }
     eprintln!("listening on http://{addr}");
     floor.run(&asks)?;
     acc.join().map_err(|_| "the listener thread panicked")?;
@@ -334,6 +434,8 @@ pub(super) struct Desk {
     tokenizer: Arc<Tokenizer>,
     template: Option<ChatTemplate>,
     context: usize,
+    /// What a client whose conversation is too long is told to do about it.
+    more_room: Option<&'static str>,
     vocab: usize,
     ids: IdGenerator,
 }
@@ -357,6 +459,7 @@ impl Desk {
             tokenizer: Arc::new(tok.clone()),
             template,
             context,
+            more_room: None,
             vocab,
             ids: IdGenerator::new(name.to_owned()),
         };
@@ -369,7 +472,13 @@ impl Desk {
             None => self.tokenizer.encode_released_prompt(&req.prompt),
         }
         .map_err(|e| ApiError::new(500, e))?;
-        let max_new = fit_reply(self.context, ids.len(), req.max_tokens)?;
+        let fit = fit_reply(self.context, ids.len(), req.max_tokens);
+        let max_new = fit.map_err(|mut too_long| {
+            if let Some(how) = self.more_room {
+                too_long.message += &format!("; {how}");
+            }
+            too_long
+        })?;
         if ids.is_empty() {
             return Err(ApiError::invalid("the prompt encodes to no tokens"));
         }
@@ -570,8 +679,8 @@ struct Running {
 type Refuse = Box<dyn FnMut(usize, usize) -> Option<GpuFault>>;
 
 struct Floor<'a> {
-    base: &'a Loaded,
-    model: &'a Lfm2Model,
+    base: &'a Served<'a>,
+    model: &'a dyn PagedModel,
     cache: Conversations,
     stop: Vec<u32>,
     vocab: usize,
@@ -592,13 +701,10 @@ struct Floor<'a> {
 }
 
 impl<'a> Floor<'a> {
-    #[expect(clippy::too_many_arguments, reason = "scheduler construction")]
     fn new(
-        base: &'a Loaded,
-        model: &'a Lfm2Model,
+        base: &'a Served<'a>,
         cache: Conversations,
         solo: SoloState,
-        stop: Vec<u32>,
         timeout: Duration,
         max_rows: usize,
         max_output_rows: usize,
@@ -606,10 +712,10 @@ impl<'a> Floor<'a> {
         let planned_batch = MAX_BATCH.min(max_output_rows);
         Self {
             base,
-            model,
+            model: base.model,
             cache,
-            stop,
-            vocab: model.vocab_size().unwrap_or(base.config.vocab_size),
+            stop: base.stop.clone(),
+            vocab: base.vocab,
             max_batch: planned_batch,
             planned_batch,
             good_batch: planned_batch,
@@ -660,7 +766,7 @@ impl<'a> Floor<'a> {
             let err = "admit".into();
             return Err(Refused::Failed { err, pages_lost });
         }
-        let begun = self.cache.begin(&self.base.engine, ids, n);
+        let begun = self.cache.begin(self.base.engine, ids, n);
         if self.take_fault(7) {
             self.cache.clamp_caps();
         }
@@ -672,7 +778,7 @@ impl<'a> Floor<'a> {
         #[cfg(test)]
         let begun = self.begin_or_inject(ids, total);
         #[cfg(not(test))]
-        let begun = self.cache.begin(&self.base.engine, ids, total);
+        let begun = self.cache.begin(self.base.engine, ids, total);
         if had_planned_caps && !self.cache.has_planned_caps() {
             self.grow_back.refused();
         }
@@ -691,7 +797,8 @@ impl<'a> Floor<'a> {
             waiting.extend(asks.try_iter());
             waiting.retain(|a| !a.cancel.load(Relaxed));
             let pctx = self.cache.limits().context;
-            if let Some(f) = waiting.front_mut() {
+            let single = self.base.single;
+            if let Some(f) = waiting.front_mut().filter(|_| single.is_some()) {
                 f.solo_only |= f.ids.len() + f.max_new.saturating_sub(f.emitted) > pctx;
             }
             let idle = self.last_multi.is_none_or(|t| t.elapsed().as_secs() >= 1);
@@ -700,8 +807,9 @@ impl<'a> Floor<'a> {
             let alone = running.is_empty() && waiting.len() == 1 && idle && has_solo;
             let solo_turn = (running.is_empty() && front_solo)
                 || (alone && waiting.front().is_some_and(|a| self.runs_on_single(&a.ids)));
-            if let Some(asked) = solo_turn.then(|| waiting.pop_front()).flatten() {
-                if let Some(handoff) = self.run_solo(asked, asks, &mut waiting)? {
+            let single = single.filter(|_| solo_turn);
+            if let Some((single, asked)) = single.and_then(|s| Some((s, waiting.pop_front()?))) {
+                if let Some(handoff) = self.run_solo(single, asked, asks, &mut waiting)? {
                     waiting.push_front(handoff);
                     self.last_multi = Some(Instant::now());
                 }
@@ -751,6 +859,7 @@ impl<'a> Floor<'a> {
 
     fn run_solo(
         &mut self,
+        (base, model): (&Loaded, &Lfm2Model),
         mut asked: Asked,
         asks: &Receiver<Asked>,
         waiting: &mut VecDeque<Asked>,
@@ -790,7 +899,7 @@ impl<'a> Floor<'a> {
         let (fail_solo, solo_ms) = (self.take_fault(2), self.delay_ms());
         #[cfg(test)]
         let fail_after_two = self.take_fault(6);
-        let (base, model, stop) = (self.base, self.model, &self.stop);
+        let stop = &self.stop;
         let (timeout, solo) = (self.timeout, &mut self.solo);
         let (mut errors, mut fault) = (base.ctx.watch_errors(), None);
         let mut reply = || -> Result<usize> {
@@ -882,7 +991,7 @@ impl<'a> Floor<'a> {
         self.solo.cache = None;
         self.solo.oversized = false;
         self.base.ctx.pool.clear();
-        let dead = !device_alive(&self.base.ctx);
+        let dead = !device_alive(self.base.ctx);
         asked.send(Event::Failed(ApiError::new(500, msg.clone())));
         if dead {
             return Err(msg.into());
@@ -904,7 +1013,7 @@ impl<'a> Floor<'a> {
             return false;
         }
         self.base.ctx.pool.clear();
-        if !device_alive(&self.base.ctx) {
+        if !device_alive(self.base.ctx) {
             return false;
         }
         let (kept, ran) = (self.good_batch, running.len());
@@ -933,7 +1042,7 @@ impl<'a> Floor<'a> {
 
     fn give_up(&mut self, w: &mut VecDeque<Asked>, r: &mut Vec<Running>, err: &str) -> Result<()> {
         self.base.ctx.pool.clear();
-        if !device_alive(&self.base.ctx) {
+        if !device_alive(self.base.ctx) {
             return Err(err.into());
         }
         let all = r.iter().all(|x| !x.in_step);
@@ -969,6 +1078,7 @@ impl<'a> Floor<'a> {
     }
 
     fn admit(&mut self, waiting: &mut VecDeque<Asked>, running: &mut Vec<Running>) -> Result<()> {
+        let has_single = self.base.single.is_some();
         while let Some(front) = waiting
             .front()
             .filter(|a| running.len() < self.max_batch && !a.solo_only)
@@ -1008,17 +1118,24 @@ impl<'a> Floor<'a> {
                     });
                     continue;
                 }
-                Err(Refused::TooLong(_)) => {
-                    asked.solo_only = true;
+                Err(Refused::TooLong(_)) if has_single || !running.is_empty() => {
+                    asked.solo_only = has_single;
                     waiting.push_front(asked);
                     return Ok(());
                 }
-                Err(Refused::Later) => {
+                // A refusal has lowered what the pages may take, and with nobody running there
+                // are no good steps to lift that again.
+                Err(Refused::TooLong(_)) if !self.cache.has_planned_caps() => {
+                    self.cache.restore_caps();
+                    waiting.push_front(asked);
+                    continue;
+                }
+                Err(Refused::TooLong(_) | Refused::Later) => {
                     "the paged KV cache cannot admit this conversation right now; try again".into()
                 }
                 Err(Refused::Failed { err, pages_lost }) => {
                     self.base.ctx.pool.clear();
-                    if !device_alive(&self.base.ctx) {
+                    if !device_alive(self.base.ctx) {
                         return Err(err.into());
                     }
                     let l = err.lines().next().unwrap_or(&err);
@@ -1029,7 +1146,7 @@ impl<'a> Floor<'a> {
                             self.cache.finish(std::mem::take(&mut r.sequence));
                         }
                         self.cache.release_pages();
-                    } else if running.is_empty() {
+                    } else if running.is_empty() && has_single {
                         // No memory for its pages: it runs alone, as one that is too long.
                         asked.solo_only = true;
                         waiting.push_front(asked);
@@ -1146,7 +1263,7 @@ impl<'a> Floor<'a> {
                 });
             }
         }
-        let (ctx, eng) = (&self.base.ctx, &self.base.engine);
+        let (ctx, eng) = (self.base.ctx, self.base.engine);
         let logits = self.cache.run(self.model, eng, &mut parts)?;
         drop(parts);
         #[cfg(test)]
@@ -1191,14 +1308,14 @@ impl<'a> Floor<'a> {
             i += 1;
             for mark in [&mut r.branch, &mut r.keep_at] {
                 if mark.is_some_and(|at| r.sequence.len() >= at) {
-                    self.cache.keep_branch(&self.base.engine, &r.sequence);
+                    self.cache.keep_branch(self.base.engine, &r.sequence);
                     *mark = None;
                 }
             }
             let mut over = false;
             if let Some(id) = picked {
                 if r.last_token.is_none() {
-                    self.cache.keep(&self.base.engine, &r.sequence);
+                    self.cache.keep(self.base.engine, &r.sequence);
                 }
                 r.last_token = Some(id);
                 if self.stop.contains(&id) {
@@ -1216,7 +1333,7 @@ impl<'a> Floor<'a> {
             if over || timed_out || r.asked.cancel.load(Relaxed) {
                 if over || timed_out {
                     r.asked.send(Event::End { timed_out });
-                    self.cache.keep(&self.base.engine, &r.sequence);
+                    self.cache.keep(self.base.engine, &r.sequence);
                 }
                 self.cache.finish(std::mem::take(&mut r.sequence));
                 return false;
@@ -1308,6 +1425,16 @@ mod tests {
         Tokenizer::from_json_text(std::path::Path::new("t"), j, None).unwrap()
     }
 
+    /// The model with its single cache or without one, and no token that ends a reply.
+    fn served<'a>(base: &'a Loaded, model: &'a Lfm2Model, single: bool) -> Served<'a> {
+        let served = Served::with_single(base, model, None, 512);
+        Served {
+            single: served.single.filter(|_| single),
+            stop: Vec::new(),
+            ..served
+        }
+    }
+
     fn cache_of(base: &Loaded, model: &Lfm2Model, pages: usize) -> Conversations {
         let shapes = model.layer_shapes().unwrap();
         let page: u64 = shapes.iter().map(|s| s.kv_page_bytes(DType::FP32)).sum();
@@ -1324,12 +1451,17 @@ mod tests {
     /// A floor in the thread of the test, without a server, for runs whose steps are the same
     /// every time.
     fn with_floor<T>(tag: &str, test: impl FnOnce(&mut Floor<'_>) -> T) -> T {
+        with_floor_of(tag, true, test)
+    }
+
+    fn with_floor_of<T>(tag: &str, single: bool, test: impl FnOnce(&mut Floor<'_>) -> T) -> T {
         let (base, model) = tiny_model(tag);
         let cache = cache_of(&base, &model, 64);
         let (rows, outputs) = step_row_limits(&model, &model.layer_shapes().unwrap(), &base.ctx);
         let alone = SoloState::new(KvCacheDtype::F32, 0, 0, 512);
         let minute = Duration::from_secs(60);
-        let mut floor = Floor::new(&base, &model, cache, alone, vec![], minute, rows, outputs);
+        let served = served(&base, &model, single);
+        let mut floor = Floor::new(&served, cache, alone, minute, rows, outputs);
         test(&mut floor)
     }
 
@@ -1413,7 +1545,8 @@ mod tests {
             let timeout = Duration::from_millis(to);
             let vocab = model.vocab_size().unwrap_or(base.config.vocab_size);
             let (desk, rx) = Desk::new(&base.tokenizer, None, ctx, vocab, depth, "t");
-            let mut floor = Floor::new(&base, &model, cache, solo_state, vec![], timeout, mr, mo);
+            let served = served(&base, &model, true);
+            let mut floor = Floor::new(&served, cache, solo_state, timeout, mr, mo);
             let (counters, (l, addr)) = (Arc::new(TestCounters::default()), bind());
             counters.delay_ms.store(ms as usize, Relaxed);
             floor.test = Some(Arc::clone(&counters));
@@ -1586,6 +1719,26 @@ mod tests {
     }
 
     #[test]
+    fn a_model_without_a_single_cache_gives_all_the_room_to_the_pages() {
+        let g = 1_000_000_000u64;
+        let held = |n| n as u64 * (192 << 10);
+        let plan = |want, ctx| plan_memory(8 * g, 3 * g, 0, want, &held, ctx, false, false);
+        let (without, with) = (plan(None, 0), plan(None, 4096));
+        assert_eq!((without.solo, without.solo_pos), (0, 0));
+        assert_eq!(without.pages, with.pages + with.solo);
+        assert!(!without.line(8 * g, false).contains("solo"));
+        assert!(with.line(8 * g, false).contains("solo cache"));
+        let notes = without.notes(None, 1024, 4096, false);
+        assert!(notes.len() == 1 && !notes[0].contains("alone"), "{notes:?}");
+        // What was asked for, unless the memory holds no more of it.
+        let more = |want, vram_mib, q4| plan(want, 0).more_room(want, vram_mib, q4);
+        assert!(more(Some(g), true, false).contains("--cache-gb"));
+        assert!(more(Some(9 * g), true, false).contains("--vram-mib"));
+        assert!(more(None, false, false).contains("--q4-weights"));
+        assert!(!more(None, false, true).contains("--"));
+    }
+
+    #[test]
     fn waterfall_prefill_shares_budget() {
         assert_eq!(prefill_budget(0, PROMPT_CHUNK, 4096), PROMPT_CHUNK);
         // The rows of a step are 512 with those of the replies.
@@ -1664,6 +1817,27 @@ mod tests {
         let err = desk.enqueue(&req).expect_err("vocab 400");
         assert!(err.status == 400 && err.message.contains("outside the model vocabulary"));
         assert!(qrx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_conversation_longer_than_the_pages_is_told_what_makes_room() {
+        let (mut desk, _asks) = Desk::new(&test_tok(), Some(ChatTemplate::ChatMl), 3, 99, 1, "o");
+        desk.more_room = Some("a larger --cache-gb makes room for more");
+        let req = ChatRequest {
+            prompt: "hi hi hi hi".into(),
+            max_tokens: 4,
+            ..Default::default()
+        };
+        let err = desk.enqueue(&req).expect_err("4 tokens in 3 places");
+        assert_eq!(
+            (err.status, err.code),
+            (400, Some("context_length_exceeded"))
+        );
+        let (both, how) = (
+            ["has 4 tokens", "holds 3"],
+            "; a larger --cache-gb makes room",
+        );
+        assert!(both.iter().all(|part| err.message.contains(part)) && err.message.contains(how));
     }
 
     #[test]
@@ -1900,6 +2074,25 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a GPU"]
+    fn without_a_single_cache_a_lone_request_gets_the_refused_pages_back() {
+        with_floor_of("pages-only", false, |floor| {
+            let counters = Arc::new(TestCounters::default());
+            counters.inject_fault.store(7, Relaxed);
+            floor.test = Some(Arc::clone(&counters));
+            let first = replies(floor, 1, 4);
+            assert!(floor.cache.book().pages() == [1] && !floor.cache.has_planned_caps());
+            let steps = fail_steps(floor, true, |_, _| false);
+            let second = replies(floor, 1, PAGE + 4);
+            assert_eq!((first[0].len(), second[0].len()), (4, PAGE + 4));
+            assert!(second[0].starts_with(&first[0]));
+            // Each token came from a step over the pages.
+            assert_eq!(steps.borrow().len(), PAGE + 4);
+            assert_eq!(counters.solo_tokens.load(Relaxed), 0);
+        });
+    }
+
+    #[test]
     fn refusals_with_no_good_step_between_them_count_once() {
         let mut grow_back = GrowBack::default();
         (0..2).for_each(|_| grow_back.refused());
@@ -1968,7 +2161,7 @@ mod tests {
         (asked, inbox): (Asked, Receiver<Event>),
         failing: Option<usize>,
     ) -> Vec<u32> {
-        let (ctx, engine) = (&floor.base.ctx, &floor.base.engine);
+        let (ctx, engine) = (floor.base.ctx, floor.base.engine);
         let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
         let (mut waiting, mut running) = (VecDeque::from([asked]), Vec::new());
         floor.admit(&mut waiting, &mut running).unwrap();
@@ -2174,7 +2367,8 @@ mod tests {
         let p = try_run(&a, &base, &model, None, "t", defaults(), bind().0).unwrap();
         assert!(p.is_some() && base.ctx.pool.max_pooled_bytes() == 128 * MIB);
         let (w, f16) = (base.ctx.memory().live_bytes(), KvCacheDtype::F16);
-        let oc = |f, dt| open_cache(&base, &model, f, w, None, 512, dt, false, true);
+        let served = served(&base, &model, true);
+        let oc = |f, dt| open_cache(&served, f, w, None, 512, dt, false, true);
         assert!(oc(w, f16).err().unwrap().contains("--vram-mib"));
         assert!(oc(4096 * MIB, f16).unwrap().1.total() <= 4096 * MIB);
         let (ls, eng, g) = (model.layer_shapes().unwrap(), &base.engine, &base.ctx);
