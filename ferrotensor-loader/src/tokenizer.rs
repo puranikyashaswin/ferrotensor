@@ -197,6 +197,8 @@ pub struct Tokenizer {
     /// The model's own released Jinja chat template and its source text, from
     /// `chat_template.jinja`, `tokenizer_config.json`, or GGUF metadata.
     released_template: Option<(crate::chat_template::ChatTemplate, String)>,
+    /// What [`released_reply_end`](Self::released_reply_end) found.
+    released_reply_end: std::sync::OnceLock<Option<u32>>,
     /// Explicit `add_bos_token` setting from `tokenizer_config.json`, if set.
     add_bos_token: Option<bool>,
     /// Whether `tokenizer_config.json` names a `bos_token` of the vocabulary
@@ -451,6 +453,7 @@ impl Tokenizer {
             has_bos: None,
             hf_tokenizer: None,
             released_template: None,
+            released_reply_end: std::sync::OnceLock::new(),
             add_bos_token: None,
         })
     }
@@ -506,6 +509,7 @@ impl Tokenizer {
             has_bos: None,
             hf_tokenizer: Some(Arc::new(hf_tokenizer)),
             released_template: None,
+            released_reply_end: std::sync::OnceLock::new(),
             add_bos_token: None,
         })
     }
@@ -683,7 +687,7 @@ impl Tokenizer {
         let Some((template, source)) = &self.released_template else {
             return Vec::new();
         };
-        let mut ids = Vec::new();
+        let mut ids = Vec::from_iter(self.released_reply_end());
         for marker in [
             "<|im_end|>",
             "<|eot_id|>",
@@ -710,6 +714,34 @@ impl Tokenizer {
             }
         }
         ids
+    }
+
+    /// The token that the released template writes behind the text of an assistant, `None` without
+    /// a template or when it writes no added token there.
+    fn released_reply_end(&self) -> Option<u32> {
+        const REPLY: &str = "ferrotensor-reply";
+        let (template, _) = self.released_template.as_ref()?;
+        let end_in = |turns: &[(&str, &str)]| {
+            use crate::chat_template::Value;
+            let message = |&(role, content): &(&str, &str)| {
+                Value::dict([("role", Value::str(role)), ("content", Value::str(content))])
+            };
+            let open = ("add_generation_prompt".to_string(), Value::Bool(false));
+            let messages = Value::list(turns.iter().map(message).collect());
+            let text = template.render(messages, None, vec![open]).ok()?;
+            let behind = text.rsplit_once(REPLY)?.1.trim_start();
+            let added = self.hf_tokenizer.as_ref()?.get_added_vocabulary();
+            let marks = added.get_vocab().iter();
+            marks
+                .filter(|(mark, _)| !mark.is_empty() && behind.starts_with(mark.as_str()))
+                .max_by_key(|(mark, _)| mark.len())
+                .map(|(_, &id)| id)
+        };
+        *self.released_reply_end.get_or_init(|| {
+            let turns = [("user", "hi"), ("assistant", REPLY), ("user", "hi")];
+            // The header of a next turn is no end: it changes with that turn.
+            end_in(&turns[..2]).filter(|&end| end_in(&turns) == Some(end))
+        })
     }
 
     /// Renders `(role, content)` pairs using the model's released Jinja chat
@@ -817,9 +849,10 @@ impl Tokenizer {
         Ok(ids)
     }
 
-    /// The token ids of an assistant reply that follows a prompt of the
-    /// detected chat template (ChatML when none is detected), closed by the
-    /// stop token.
+    /// The token ids of an assistant reply that follows a prompt of
+    /// [`encode_chat`](Self::encode_chat), closed by the token that the model's
+    /// released chat template writes there, else by
+    /// [`chat_stop_token_id`](Self::chat_stop_token_id).
     ///
     /// # Errors
     ///
@@ -831,7 +864,8 @@ impl Tokenizer {
         } else {
             self.encode_continuation(text)?
         };
-        ids.push(self.chat_stop_token_id());
+        let end = self.released_reply_end();
+        ids.push(end.unwrap_or_else(|| self.chat_stop_token_id()));
         Ok(ids)
     }
 
@@ -2000,6 +2034,7 @@ mod tests {
             has_bos: None,
             hf_tokenizer: Some(Arc::new(hf)),
             released_template: None,
+            released_reply_end: std::sync::OnceLock::new(),
             add_bos_token: None,
         })
     }
@@ -2758,6 +2793,35 @@ mod tests {
         // The next prompt of a running conversation starts with these ids.
         let next = tokenizer.encode_conversation(None, &["u", "yo", "v"])?;
         assert_eq!(next.get(..row.len()), Some(row.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reply_ends_as_before_where_the_template_writes_no_end() -> Result<(), String> {
+        let header = "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}\n{% endfor %}";
+        for (template, end) in [
+            (format!("{header}<|assistant|>\n"), "</s>"),
+            (header.to_string(), "</s>"),
+            (header.replace("}}\n", "}}<|end|>\n"), "<|end|>"),
+        ] {
+            let mut json = byte_level_tokenizer_json();
+            for (id, mark) in (259u32..).zip(["<|user|>", "<|assistant|>", "<|end|>"]) {
+                json["model"]["vocab"][mark] = id.into();
+                let added = json["added_tokens"]
+                    .as_array_mut()
+                    .ok_or("no added tokens")?;
+                added.push(serde_json::json!({
+                    "id": id, "content": mark, "single_word": false, "lstrip": false,
+                    "rstrip": false, "normalized": false, "special": true
+                }));
+            }
+            let config = serde_json::json!({"eos_token": "</s>", "chat_template": template});
+            let config = config.to_string();
+            let path = Path::new("tokenizer.json");
+            let tokenizer = Tokenizer::from_json_text(path, &json.to_string(), Some(&config))?;
+            let reply = tokenizer.encode_reply("yo")?;
+            assert_eq!(reply.last(), Some(&tokenizer.vocab[end]), "{template}");
+        }
         Ok(())
     }
 
