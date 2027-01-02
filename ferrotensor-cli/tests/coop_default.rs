@@ -1,7 +1,7 @@
 //! The cooperative-matrix kernels as the default on a Vulkan NVIDIA GPU: the
 //! cached self-check verdict, the fall back to the f32 kernels when f16
-//! overflows in generate, eval and training, the `f16_overflows` keys, and the
-//! commands that send products with 4-bit and 8-bit weights there.
+//! overflows in generate, chat, serve, eval and training, the `f16_overflows`
+//! keys, and the commands that send products with 4-bit and 8-bit weights there.
 //!
 //! Each test asks `info --json` for `coop_default` and skips, with a message,
 //! when the kernels are not running on this device (any adapter but Vulkan
@@ -11,6 +11,7 @@
 
 mod common;
 
+use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -604,10 +605,11 @@ fn training_and_scoring_send_quantized_weights_to_the_coop_kernels() {
     }
     let model = model_dir("coop-quant-model", 1.0);
     let data = common::TempDir::new("coop-quant-data");
-    let (rows, pairs, items) = (
+    let (rows, pairs, items, answers) = (
         data.path().join("rows.jsonl"),
         data.path().join("pairs.jsonl"),
         data.path().join("items.jsonl"),
+        data.path().join("answers.jsonl"),
     );
     let prompt = long_prompt();
     write_lines(
@@ -625,6 +627,10 @@ fn training_and_scoring_send_quantized_weights_to_the_coop_kernels() {
         &items,
         &[serde_json::json!({ "id": 1, "context": prompt, "choices": ["w9 w10", "w11 w12"] })],
     );
+    write_lines(
+        &answers,
+        &[serde_json::json!({ "id": 1, "context": prompt, "until": [], "max_new_tokens": 2 })],
+    );
     let run = |command: &str, task: &str, file: &Path, bits: &str, quant: Option<&str>| {
         let out = common::TempDir::new("coop-quant-out");
         let mut args = vec![command, "--model", s(model.path()), "--data", s(file)];
@@ -632,7 +638,7 @@ fn training_and_scoring_send_quantized_weights_to_the_coop_kernels() {
         if bits == "--q4-weights" {
             args.extend(["--q4-group", "32"]);
         }
-        if task != "choices" {
+        if !matches!(task, "choices" | "generate") {
             args.push("--no-chat-template");
         }
         if command == "train" {
@@ -665,6 +671,8 @@ fn training_and_scoring_send_quantized_weights_to_the_coop_kernels() {
         ("eval", "choices", &items, "--q4-weights", true),
         ("eval", "choices", &items, "--q8-weights", false),
         ("eval", "dpo", &pairs, "--q4-weights", false),
+        ("eval", "generate", &answers, "--q4-weights", true),
+        ("eval", "generate", &answers, "--q8-weights", false),
     ] {
         let label = format!("{command} --task {task} {bits}");
         let (summary, took) = run(command, task, file, bits, None);
@@ -684,6 +692,136 @@ fn training_and_scoring_send_quantized_weights_to_the_coop_kernels() {
                 "{label}: {got} and {want}"
             );
         }
+    }
+}
+
+/// A way to ask for a reply: a command, or a server with flags.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    Generate,
+    Chat,
+    Serve(&'static [&'static str]),
+}
+
+/// The servers keep the text of a client that is alone in one piece, keep every text in pages, and
+/// answer one request at a time.
+const ASKS: [Ask; 5] = [
+    Ask::Generate,
+    Ask::Chat,
+    Ask::Serve(&["--vram-mib", "4096"]),
+    Ask::Serve(&["--vram-mib", "4096", "--cache-gb", "100"]),
+    Ask::Serve(&["--cache-gb", "0.000001"]),
+];
+
+/// The greedy reply to a long prompt with the weights that `bits` names, and what was printed to
+/// stderr. `cache` holds the verdicts on the kernels, `set` is the environment; a server must have
+/// checked the kernels for quantized weights before it listens, if `checks`.
+fn ask(
+    (ask, model, bits): (Ask, &Path, &[&str]),
+    cache: &Path,
+    set: &[(&str, &str)],
+    checks: bool,
+) -> (String, String) {
+    let environment = |command: &mut Command| {
+        command
+            .env("FERROTENSOR_AUTOTUNE_CACHE", cache.join("autotune.txt"))
+            .env_remove(EXPERIMENTAL)
+            .env_remove("FERROTENSOR_COOP_QUANT")
+            .envs(set.iter().copied());
+    };
+    let prompt = long_prompt();
+    let run = |args: &[&str], key: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+        environment(&mut command);
+        command.args(args).args(["--model", s(model), "--json"]);
+        command.args(["--temperature", "0", "--max-new-tokens", "4"]);
+        command.args(bits).stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("run the ferrotensor binary");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        writeln!(stdin, "{prompt}").expect("write the message");
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait for the reply");
+        let reply = json(&out)[key].as_str().expect("a reply").to_owned();
+        (reply, text(&out.stderr))
+    };
+    match ask {
+        Ask::Generate => run(&["generate", "--prompt", &prompt], "text"),
+        Ask::Chat => run(&["chat"], "reply"),
+        Ask::Serve(flags) => {
+            let server = common::Server::start_with(model, &[flags, bits].concat(), environment);
+            let checked = cache.join("coop-quant-check.txt").exists();
+            assert_eq!(checked, checks, "{ask:?}: {}", server.log);
+            let body = serde_json::json!({ "messages": [{ "role": "user", "content": prompt }] });
+            let path = "/v1/chat/completions";
+            let (status, body) = common::http_post(&server.addr, path, &body.to_string());
+            assert_eq!(status, 200, "{ask:?}: {body}");
+            let reply = &common::json_body(&body)["choices"][0]["message"]["content"];
+            (reply.as_str().expect("a reply").to_owned(), server.stop())
+        }
+    }
+}
+
+/// A model of [`model_dir`] with a chat template.
+fn chat_model_dir(tag: &str, norm: f32) -> common::TempDir {
+    let dir = model_dir(tag, norm);
+    common::write_tiny_chatml_tokenizer(dir.path());
+    dir
+}
+
+const FOUR_BITS: [&str; 3] = ["--q4-weights", "--q4-group", "32"];
+
+#[test]
+#[ignore = "needs a GPU"]
+fn replies_send_4_bit_weights_to_the_coop_kernels() {
+    let name = "replies_send_4_bit_weights_to_the_coop_kernels";
+    let first = common::TempDir::new("coop-replies");
+    if !runs_16x16_by_default(name, first.path()) {
+        return;
+    }
+    let model = chat_model_dir("coop-replies-model", 1.0);
+    for way in ASKS {
+        for (bits, set, takes) in [
+            (&FOUR_BITS[..], &[][..], true),
+            (&FOUR_BITS, &[("FERROTENSOR_COOP_QUANT", "0")], false),
+            (&["--q8-weights"], &[], false),
+        ] {
+            let cache = common::TempDir::new("coop-replies-cache");
+            ask((way, model.path(), bits), cache.path(), set, takes);
+            let checked = cache.path().join("coop-quant-check.txt").exists();
+            assert_eq!(checked, takes, "{way:?} {bits:?} {set:?}");
+        }
+    }
+}
+
+/// The attention stays on the f32 kernels here and the head runs on one row, so only a product
+/// with 4-bit weights can overflow.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_f16_overflow_on_4_bit_weights_gives_the_reply_of_the_f32_kernels() {
+    let name = "an_f16_overflow_on_4_bit_weights_gives_the_reply_of_the_f32_kernels";
+    let cache = common::TempDir::new("coop-replies-overflow");
+    if !runs_16x16_by_default(name, cache.path()) {
+        return;
+    }
+    let model = chat_model_dir("coop-replies-overflow-model", 1.0e5);
+    for way in ASKS {
+        let asked = (way, model.path(), &FOUR_BITS[..]);
+        let set = |quant| {
+            [
+                ("FERROTENSOR_FLASH_COOP", "0"),
+                ("FERROTENSOR_COOP_QUANT", quant),
+            ]
+        };
+        let (reply, log) = ask(asked, cache.path(), &set(""), true);
+        // The pages have a message of their own.
+        let overflowed = log.contains("went past the f16 range") || log.contains("f16 overflow in");
+        assert!(overflowed, "{way:?}: {log}");
+        let scalar = common::TempDir::new("coop-replies-scalar");
+        let (want, log) = ask(asked, scalar.path(), &set("0"), false);
+        assert!(!log.contains("f16"), "{way:?} on the f32 kernels: {log}");
+        assert_eq!(reply, want, "{way:?}");
     }
 }
 

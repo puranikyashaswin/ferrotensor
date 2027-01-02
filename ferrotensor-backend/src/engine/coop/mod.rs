@@ -86,8 +86,8 @@ pub const MIN_ROWS: u32 = 2;
 ///   with an `f32` retry or a loss scale that falls, may opt in on measured
 ///   `16x16` adapters (`Frag::Sixteen`) via
 ///   [`ComputeEngine::enable_inference_coop_quant`], as the commands `train`,
-///   `finetune` and `eval` do. Stays off on `8x8` adapters (Apple Metal) when
-///   unset.
+///   `finetune`, `eval`, `generate`, `chat` and `serve` do. Stays off on `8x8`
+///   adapters (Apple Metal) when unset.
 /// - `1`: forced on everywhere.
 /// - Any other non-empty value (such as `0`): forced off everywhere, even if
 ///   [`ComputeEngine::enable_inference_coop_quant`] is called.
@@ -793,6 +793,15 @@ impl ComputeEngine {
             {
                 coop.quant.store(true, Relaxed);
             }
+        }
+    }
+
+    /// Checks the kernels for 4-bit and 8-bit weights now, if such products run on them
+    /// ([`enable_inference_coop_quant`](Self::enable_inference_coop_quant)), and not before the
+    /// first of these: once on a machine this takes some seconds.
+    pub fn check_coop_quant(&self, ctx: &WgpuContext) {
+        if self.coop_quant_active() {
+            self.coop_quant_first_use_check(ctx);
         }
     }
 

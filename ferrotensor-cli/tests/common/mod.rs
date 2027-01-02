@@ -216,13 +216,22 @@ pub struct Server {
     pub addr: String,
     /// What the server printed to stderr before it listened.
     pub log: String,
+    /// Reads all that the server prints to stderr until it ends.
+    reader: Option<std::thread::JoinHandle<String>>,
 }
 
 impl Server {
     /// Starts `serve` on the tiny model with greedy sampling and an f32 KV
     /// cache, as the `chat` runs it is compared with.
     pub fn start(model: &Path, extra: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+        Self::start_with(model, extra, |_| {})
+    }
+
+    /// [`start`](Self::start) after `set` has changed the command, such as its environment.
+    pub fn start_with(model: &Path, extra: &[&str], set: impl FnOnce(&mut Command)) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+        set(&mut command);
+        let mut child = command
             .args(["serve", "--port", "0", "--model"])
             .arg(model)
             .args([
@@ -240,29 +249,28 @@ impl Server {
             .expect("run the ferrotensor binary");
         let stderr = child.stderr.take().expect("piped stderr");
         let (sender, receiver) = std::sync::mpsc::channel::<Result<(String, String), String>>();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             use std::io::BufRead as _;
             let mut log = String::new();
             let mut sent = false;
             for line in std::io::BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
-                if !sent {
-                    if let Some(addr) = line.strip_prefix("listening on http://") {
-                        sent = true;
-                        if sender.send(Ok((addr.to_owned(), log.clone()))).is_err() {
-                            return;
-                        }
+                // After it listens, the lines are still read, so that a full
+                // pipe never blocks the server.
+                if let Some(addr) = line.strip_prefix("listening on http://").filter(|_| !sent) {
+                    sent = true;
+                    if sender.send(Ok((addr.to_owned(), log.clone()))).is_err() {
+                        break;
                     }
-                    log.push_str(&line);
-                    log.push('\n');
                 }
-                // After it listens, the lines are read and dropped so that a
-                // full pipe never blocks the server.
+                log.push_str(&line);
+                log.push('\n');
             }
-            if !sent && sender.send(Err(log)).is_err() {
+            if !sent && sender.send(Err(log.clone())).is_err() {
                 // Nobody waits any more: the test ended first.
                 eprintln!("the server log has no reader");
             }
+            log
         });
         let listening = receiver
             .recv_timeout(std::time::Duration::from_secs(300))
@@ -273,18 +281,30 @@ impl Server {
             child,
             addr: format!("127.0.0.1:{port}"),
             log,
+            reader: Some(reader),
         }
     }
-}
 
-impl Drop for Server {
-    fn drop(&mut self) {
+    /// Ends the server and returns all that it printed to stderr.
+    pub fn stop(mut self) -> String {
+        self.end();
+        let reader = self.reader.take().expect("the server ends once");
+        reader.join().expect("read the log of the server")
+    }
+
+    fn end(&mut self) {
         if let Err(e) = self.child.kill() {
             eprintln!("cannot stop the server: {e}");
         }
         if let Err(e) = self.child.wait() {
             eprintln!("cannot wait for the server: {e}");
         }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 

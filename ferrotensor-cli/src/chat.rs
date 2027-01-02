@@ -63,7 +63,8 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     if args.qwen4.fast {
         return Err(unmet("--fast is for qwen4_moe models only"));
     }
-    let base = load_base(&args.model, KernelTiming::Off).await?;
+    let mut base = load_base(&args.model, KernelTiming::Off).await?;
+    crate::set_up(&mut base, None, crate::Task::Generate, false);
     let tokenizer = &base.tokenizer;
     if !tokenizer.has_any_chat_template() {
         return Err(unmet(

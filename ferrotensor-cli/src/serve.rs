@@ -227,7 +227,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     if args.prompt_cache.is_some() {
         return Err(unmet("--prompt-cache is for qwen4_moe models only"));
     }
-    let base = load_base(&args.model, KernelTiming::Off).await?;
+    let mut base = load_base(&args.model, KernelTiming::Off).await?;
+    crate::set_up(&mut base, None, crate::Task::Generate, false);
+    // Some seconds once on a machine, which no request shall wait for.
+    base.engine.check_coop_quant(&base.ctx);
     let (chat_template, template_label, serve_template) = if base
         .tokenizer
         .has_released_chat_template()

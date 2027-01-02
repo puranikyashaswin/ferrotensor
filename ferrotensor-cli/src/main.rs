@@ -1356,17 +1356,17 @@ async fn load_base_opts(
     })
 }
 
-/// Sets `base` up to train on or to score a `task`: the memory of its head, and whether products
-/// with 4-bit and 8-bit weights go to the cooperative matrices too, where the card has them.
+/// Sets `base` up to train on, to score or to answer (`Task::Generate`) a `task`: the memory of
+/// its head, and whether products with 4-bit and 8-bit weights go to the cooperative matrices
+/// too, where the card has them.
 ///
-/// That takes an answer to a value that f16 cannot hold. A trainer lowers its loss scale and a
-/// score is taken again on the f32 kernels, but not that of preference pairs, held out in a
-/// training run or not. `eval --task generate` keeps to the replies of `generate`. Scoring on
-/// 8-bit weights stays as it is, for it does not get faster.
+/// That takes an answer to a value that f16 cannot hold. A trainer lowers its loss scale, and a
+/// score or a pass of a reply is taken again on the f32 kernels, but not the score of preference
+/// pairs, held out in a training run or not. Scoring and answering on 8-bit weights stay as they
+/// are.
 pub(crate) fn set_up(base: &mut Loaded, head_memory_mib: Option<u64>, task: Task, trains: bool) {
     base.head_memory = head_memory_mib.map(head_memory_bytes);
-    let answers = !matches!(task, Task::Dpo | Task::Generate);
-    if answers && (base.q4.is_some() || base.q8 && trains) {
+    if task != Task::Dpo && (base.q4.is_some() || base.q8 && trains) {
         base.engine.enable_inference_coop_quant();
     }
 }
@@ -2260,7 +2260,8 @@ async fn generate(args: GenerateArgs) -> Result<()> {
             "--trace and --dump-layers are for qwen4_moe models only",
         ));
     }
-    let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    let mut base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    set_up(&mut base, None, Task::Generate, false);
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     if !args.no_kv_cache {
         fuse_for_decode(&base, &mut model)?;
@@ -6695,7 +6696,8 @@ mod tests {
             (true, false, Task::Sft, false, true),
             (true, false, Task::Choices, false, true),
             (false, true, Task::Choices, false, false),
-            (true, false, Task::Generate, false, false),
+            (true, false, Task::Generate, false, true),
+            (false, true, Task::Generate, false, false),
             (true, false, Task::Dpo, false, false),
         ] {
             let mut base = tiny_base(&dir);
