@@ -107,6 +107,9 @@ sized from free GPU memory or `--cache-gb`, with up to 256 waiting and 512 open
 connections, and a single-conversation fast path when alone); models that cannot
 run paged (such as conv-block or `qwen4_moe`) fall back to one request at a time
 (up to 16 waiting, 64 open connections) and print one line at startup saying so.
+Qwen3.5 (`qwen3_5`, `qwen3_5_moe`) and Qwen3 with experts (`qwen3_moe`) run in
+`serve` only and on the pages only (`serve/qwen35.rs`): a client that is alone has
+no fast path, and a conversation longer than the pages gets a 400.
 Errors are `{"error": {"message", "type"}}` objects with
 the status 400, 403, 404, 405, 413, 415, 500 or 503. A body over 1 MiB gets 413
 and a chunked request body 411; every connection closes after one answer. A
@@ -692,6 +695,11 @@ it for f16 weights of 1,016 columns or more.
   `scripts/muse_draft_reference.py` makes for the INT4 one). They skip with a
   message when these are unset and fail with `FERROTENSOR_REQUIRE_FIXTURES=1`; CI
   sets all three in `gpu-muse`.
+  The Qwen3.5 tests (`ferrotensor-graph/tests/gpu_qwen35.rs`,
+  `ferrotensor-cli/tests/serve_qwen35.rs`) read
+  `FERROTENSOR_QWEN35_TINY_FIXTURE`, the reduced checkpoints that
+  `scripts/qwen35_reference.py` makes with transformers, in the same way; CI sets
+  it in `gpu-qwen35`.
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.
   No `let _ =`, `.ok()` or `unwrap_or_default()` to silence a `Result`.
 - In library code a lint is suppressed with `#[expect(lint, reason = "...")]`.

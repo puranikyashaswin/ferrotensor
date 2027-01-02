@@ -22,6 +22,7 @@ pub mod model_builder;
 pub mod muse;
 pub mod muse_draft;
 pub mod paged;
+pub mod qwen35;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
 /// Host-side RoPE frequency tables.
@@ -996,6 +997,18 @@ impl Attention {
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
+        step: paged::LayerStep<'_>,
+    ) -> Result<Tensor, String> {
+        let attended = self.attend_paged(engine, x, step)?;
+        Ok(self.o_proj.forward(engine, &attended))
+    }
+
+    /// [`forward_paged`](Self::forward_paged) up to the output projection, for a layer
+    /// that gates what goes into it.
+    pub(crate) fn attend_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
         paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
     ) -> Result<Tensor, String> {
         let ctx = &x.ctx;
@@ -1039,9 +1052,7 @@ impl Attention {
             .paged_store(ctx, rows, (&k.data, &v.data), layer)
             .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
             .map_err(|e| format!("the attention over pages: {e}"))?;
-        Ok(self
-            .o_proj
-            .forward(engine, &Tensor::frozen(ctx.clone(), out)))
+        Ok(Tensor::frozen(ctx.clone(), out))
     }
 
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,

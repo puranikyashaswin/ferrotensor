@@ -88,6 +88,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 mod muse;
+mod qwen35;
 
 pub use crate::family::Architecture;
 
@@ -1600,6 +1601,38 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(())
     }
 
+    /// Fails when the weights are to be stored in 8 and in 4 bits at once, or in 8 on a
+    /// device that cannot.
+    fn check_quantized_storage(&self) -> Result<()> {
+        if self.q8 && self.q4.is_some() {
+            return Err(BuildError::Other(
+                "8-bit and 4-bit base weights cannot be combined: choose one of \
+                 with_q8_weights and with_q4_weights"
+                    .into(),
+            ));
+        }
+        if self.q8 && !self.engine.q8_available(&self.ctx) {
+            return Err(BuildError::Other(
+                "8-bit base weights are not available on this device: its shader \
+                 compiler refused the 8-bit kernel"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fails when the 4-bit selection picked nothing: `any` says whether a weight of the
+    /// model is in 4 bits.
+    fn check_q4_selection(&self, any: bool) -> Result<()> {
+        match &self.q4 {
+            Some(q4) if !any => Err(BuildError::Other(format!(
+                "the 4-bit selection (modules {:?}, skip {:?}) matches no linear weight",
+                q4.modules, q4.skip
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Build the complete model, or explain which weight or setting is
     /// missing or unsupported.
     pub fn build(self) -> Result<Lfm2Model> {
@@ -1617,20 +1650,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     .into(),
             ));
         }
-        if self.q8 && self.q4.is_some() {
-            return Err(BuildError::Other(
-                "8-bit and 4-bit base weights cannot be combined: choose one of \
-                 with_q8_weights and with_q4_weights"
-                    .into(),
-            ));
-        }
-        if self.q8 && !self.engine.q8_available(&self.ctx) {
-            return Err(BuildError::Other(
-                "8-bit base weights are not available on this device: its shader \
-                 compiler refused the 8-bit kernel"
-                    .into(),
-            ));
-        }
+        self.check_quantized_storage()?;
         self.check_not_pre_quantized()?;
         let spec = family_spec(&self.config)?;
         let arch = spec.architecture;
@@ -1780,17 +1800,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
             model = model
                 .with_learned_positions_offset(self.load_positions(&spec, ckpt_prefix)?, offset);
         }
-        if let Some(q4) = &self.q4 {
-            if !model
-                .named_params()
-                .values()
-                .any(|t| t.data.dtype == DType::Q4)
-            {
-                return Err(BuildError::Other(format!(
-                    "the 4-bit selection (modules {:?}, skip {:?}) matches no linear weight",
-                    q4.modules, q4.skip
-                )));
-            }
+        if self.q4.is_some() {
+            let params = model.named_params();
+            self.check_q4_selection(params.values().any(|t| t.data.dtype == DType::Q4))?;
         }
         if self.q8
             && !model
