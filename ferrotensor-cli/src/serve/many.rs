@@ -1416,8 +1416,14 @@ fn waterfall_shares(caps: &[(bool, usize)], mut left: usize) -> Vec<usize> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+#[path = "../../tests/common/qwen35.rs"]
+mod qwen35_reference;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::qwen35_reference as reference;
     use super::*;
     use crate::serve::{tests::defaults, tests::serve_args, MAX_CONNECTIONS, QUEUE_DEPTH};
     use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
@@ -2130,18 +2136,12 @@ mod tests {
         });
     }
 
-    /// A floor without a single cache for the reduced Qwen3.5 of `scripts/qwen35_reference.py`,
-    /// whose replies open with four tokens that the next turn does not have.
-    fn with_qwen35_floor(test: impl FnOnce(&mut Floor<'_>)) {
-        const NAME: &str = "FERROTENSOR_QWEN35_TINY_FIXTURE";
-        let Some(dirs) = std::env::var_os(NAME) else {
-            assert!(std::env::var_os("FERROTENSOR_REQUIRE_FIXTURES").is_none());
-            return eprintln!("skipped: {NAME} is not set");
-        };
-        let dir = std::env::split_paths(&dirs).next().unwrap();
+    /// A floor without a single cache for the reduced model in `dir`, whose replies open with
+    /// four tokens that the next turn does not have.
+    fn with_qwen35_floor(dir: &std::path::Path, test: impl FnOnce(&mut Floor<'_>)) {
         let (config, text) = load_qwen35_config(&dir.join("config.json")).unwrap();
         let mut weights = WeightsContext::new();
-        weights.load_model_dir(&dir).unwrap();
+        weights.load_model_dir(dir).unwrap();
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
         let (engine, tokenizer) = (Arc::new(ComputeEngine::new(&ctx)), test_tok());
         let builder = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config);
@@ -2174,8 +2174,56 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+    fn qwen35_shares_each_step_between_eight_clients() {
+        for dir in reference::models().unwrap_or_default() {
+            let wanted = reference::replies(&dir, "greedy");
+            with_qwen35_floor(&dir, |floor| {
+                let steps = fail_steps(floor, true, |_, _| false);
+                let (queue, asks) = mpsc::sync_channel(8);
+                let clients = wanted[..8].iter().map(|(prompt, reply)| {
+                    let (mut asked, inbox) = ask(0, reply.len());
+                    asked.ids.clone_from(prompt);
+                    queue.try_send(asked).ok().unwrap();
+                    (inbox, reply)
+                });
+                let clients: Vec<_> = clients.collect();
+                drop(queue);
+                floor.run(&asks).unwrap();
+                for (client, (inbox, reply)) in clients.into_iter().enumerate() {
+                    let (got, ended) = reply_in(&inbox);
+                    assert!(
+                        ended && got == *reply,
+                        "{}, {client}: {got:?}",
+                        dir.display()
+                    );
+                }
+                let most = steps.borrow().iter().map(|&(clients, _)| clients).max();
+                // Clients whose prompts start alike wait for the first to have read that start.
+                assert!(most >= Some(4), "at most {most:?} clients in a step");
+            });
+        }
+    }
+
+    /// The tokens that came to a client, and whether the reply then ended as it should.
+    fn reply_in(inbox: &Receiver<Event>) -> (Vec<u32>, bool) {
+        let (mut tokens, mut ended) = (Vec::new(), false);
+        for event in inbox.try_iter() {
+            match event {
+                Event::Token(id) => tokens.push(id),
+                Event::End { timed_out } => ended = !timed_out,
+                _ => {}
+            }
+        }
+        (tokens, ended)
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
     fn qwen35_goes_on_from_the_state_before_the_opening_of_a_reply() {
-        with_qwen35_floor(|floor| {
+        let Some(dirs) = reference::models() else {
+            return;
+        };
+        with_qwen35_floor(&dirs[0], |floor| {
             let counters = Arc::new(TestCounters::default());
             floor.test = Some(Arc::clone(&counters));
             let reply = |floor: &mut Floor<'_>, ids: &[u32]| {
@@ -2184,15 +2232,9 @@ mod tests {
                 queue.try_send(asked).ok().unwrap();
                 drop(queue);
                 floor.run(&asks).unwrap();
-                let token = |event| match event {
-                    Event::Token(id) => Some(id),
-                    _ => None,
-                };
-                let reused = counters.prefix_reused.swap(0, Relaxed);
-                (
-                    inbox.try_iter().filter_map(token).collect::<Vec<u32>>(),
-                    reused,
-                )
+                let (tokens, ended) = reply_in(&inbox);
+                assert!(ended && tokens.len() == 4, "{tokens:?}, ended {ended}");
+                (tokens, counters.prefix_reused.swap(0, Relaxed))
             };
             let text = |from: u32, n: u32| (from..from + n).map(|i| i * 7 % 300);
             let opening = [5, 6, 7, 8];

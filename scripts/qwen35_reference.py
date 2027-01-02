@@ -60,6 +60,8 @@ KINDS = {
 TOKENS = 300
 # The tokens that the third text shares with the first: more than a page and not a whole number of them.
 SHARED = 140
+# The lengths of the prompts taken from each text, and how many tokens the model then writes.
+PROMPTS, WRITTEN = (21, 91, 131, 171, 201, 281), 4
 
 
 def model_of(kind, text):
@@ -74,6 +76,23 @@ def model_of(kind, text):
 def logits_of(model, ids):
     with torch.no_grad():
         return model(input_ids=torch.tensor([ids]), use_cache=False).logits[0]
+
+
+def greedy_of(model, texts):
+    """A row for each prompt: the number of its text, its length and the most likely tokens, one after the other.
+    Without those where one leads the next by less than any kernel rounds, or ends the reply."""
+    rows = []
+    for number, text in enumerate(texts):
+        for length in PROMPTS:
+            ids, leads = text[:length].tolist(), []
+            for _ in range(WRITTEN):
+                last = logits_of(model, ids)[-1]
+                first, second = last.topk(2).values
+                leads.append((first - second) / last.abs().max())
+                ids.append(int(last.argmax()))
+            if min(leads) > 0.01 and DECODER["eos_token_id"] not in ids[length:]:
+                rows.append([number, length, *ids[length:]])
+    return torch.tensor(rows)
 
 
 def with_f16_cache(model, run):
@@ -165,6 +184,7 @@ def tiny(out, kind):
     ids[2, :SHARED] = ids[0, :SHARED]
     texts = lambda: torch.stack([logits_of(model, row.tolist()) for row in ids])
     logits, logits_f16_cache = texts(), with_f16_cache(model, texts)
+    greedy = greedy_of(model, ids)
     set_weights(model, q4_params)
     logits_q4 = logits_of(model, ids[0].tolist())
     save_file(
@@ -173,11 +193,14 @@ def tiny(out, kind):
             "logits": logits.contiguous(),
             "logits_f16_cache": logits_f16_cache.contiguous(),
             "logits_q4": logits_q4.contiguous(),
+            "greedy": greedy,
+            "greedy_q4": greedy_of(model, ids),
         },
         out / "expected.safetensors",
     )
     print(
-        f"{kind}: {len(state)} tensors, 3 texts of {TOKENS} tokens, largest logit {logits.abs().max():.2f}"
+        f"{kind}: {len(state)} tensors, 3 texts of {TOKENS} tokens, largest logit {logits.abs().max():.2f}, "
+        f"{len(greedy)} greedy replies"
     )
 
 

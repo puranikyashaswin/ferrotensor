@@ -402,8 +402,8 @@ jobs:
           -- --ignored --test-threads=1
       - name: The server against the references
         run: >
-          cargo test --release -p ferrotensor-cli --bin ferrotensor --test serve_qwen35 qwen35
-          -- --include-ignored --test-threads=1
+          cargo test --release -p ferrotensor-cli --bin ferrotensor --test serve_qwen35
+          -- qwen35 without_a_single_cache --include-ignored --test-threads=1
 
   # The same GPU suites through the other two wgpu backends. macOS arm64
   # runners expose Metal on a paravirtualised Apple GPU; Windows runners have
