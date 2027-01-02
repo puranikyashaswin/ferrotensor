@@ -1225,9 +1225,11 @@ impl<'a> Floor<'a> {
         });
         #[cfg(test)]
         self.mark(|c| {
-            c.reserved_pages
-                .store(self.cache.book().reserved().iter().sum(), Relaxed);
+            use std::sync::atomic::Ordering::Release;
             c.paged_bytes.store(self.cache.bytes() as usize, Relaxed);
+            // Last: a test that sees no reserved page here may reset the bytes.
+            let reserved = self.cache.book().reserved().iter().sum();
+            c.reserved_pages.store(reserved, Release);
         });
     }
 }
@@ -1746,8 +1748,10 @@ mod tests {
         // One more: on the pages, with the same words.
         assert_eq!(ask(&jump, 269), (alone[4].0.clone(), true));
         assert_ne!(alone[4].0, alone[0].0);
-        // Now the pages hold more of it, but where four pieces are missing it stays there.
+        // The reply ends before the server has counted its last step.
+        assert!(wait_for(&jump.counters.reserved_pages, |n| n == 0));
         jump.counters.paged_bytes.store(0, Relaxed);
+        // Now the pages hold more of it, but where four pieces are missing it stays there.
         assert!(!ask(&jump, 173).1);
         // 270 is asked as on any other card, where nothing changes.
         assert!(!ask(&start("other"), 270).1);
