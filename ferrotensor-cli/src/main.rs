@@ -2054,6 +2054,12 @@ thread_local! {
     static OVERFLOW_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Counts a pass of a test. Whether it is the one that counts as overflowed.
+#[cfg(test)]
+fn overflow_is_due() -> bool {
+    OVERFLOW_AT.replace(OVERFLOW_AT.get().saturating_sub(1)) == 1
+}
+
 /// Checks the overflow counter after a forward. When the count grew past
 /// `before`, the staged f16 values left the f16 range and the
 /// cooperative-matrix kernels gave NaN or clamped results for them: this
@@ -2063,7 +2069,7 @@ thread_local! {
 /// kernels were not routed.
 async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Option<u64>> {
     #[cfg(test)]
-    if OVERFLOW_AT.replace(OVERFLOW_AT.get().saturating_sub(1)) == 1 {
+    if overflow_is_due() {
         return Ok(Some(1));
     }
     let Some(before) = before else {
@@ -6962,8 +6968,9 @@ mod tests {
         for cached in [false, true] {
             let (calm, overflows) = reply(cached, 0);
             assert_eq!((calm.len(), overflows), (max_new, 0));
-            // The prompt goes into a cache in three pieces, and the last token into no pass.
-            let passes = if cached { 3 } else { 1 } + max_new - 1;
+            // The prompt goes into a cache in three pieces, and the passes of one token after
+            // them are too short to overflow. Without a cache every token has a whole pass.
+            let passes = if cached { 3 } else { max_new };
             for pass in 1..=passes {
                 let label = format!("pass {pass}, with a cache: {cached}");
                 assert_eq!(reply(cached, pass), (calm.clone(), 1), "{label}");
