@@ -1362,8 +1362,8 @@ async fn load_base_opts(
 ///
 /// That takes an answer to a value that f16 cannot hold. A trainer lowers its loss scale, and a
 /// score or a pass of a reply is taken again on the f32 kernels, but not the score of preference
-/// pairs, held out in a training run or not. Scoring and answering on 8-bit weights stay as they
-/// are.
+/// pairs, held out in a training run or not. With 8-bit weights only a training does so: scores
+/// do not get faster, and a few conversations of `serve` at once write slower.
 pub(crate) fn set_up(base: &mut Loaded, head_memory_mib: Option<u64>, task: Task, trains: bool) {
     base.head_memory = head_memory_mib.map(head_memory_bytes);
     if task != Task::Dpo && (base.q4.is_some() || base.q8 && trains) {

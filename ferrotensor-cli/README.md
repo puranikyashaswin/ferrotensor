@@ -292,11 +292,10 @@ from the f16/f32/bf16 safetensors, and the matmul decodes them and
 computes in f32, or on cooperative matrices as said below. `lm_head` stays f16 and the frozen embedding table is f16; the
 norms and the LoRA adapters stay f32.
 
-`train` and `finetune`, but for `--task dpo`, send the matmuls against 4-bit
-and 8-bit base weights (`--q4-weights`, `--q8-weights`) to cooperative
-matrices, on a device that runs the cooperative-matrix kernels (below) with
-16x16 matrices. `eval`, `generate`, `chat` and `serve` do so with 4-bit weights,
-but for `eval --task dpo`. The decoded weight and the input are then rounded to
+`train` and `finetune` send the matmuls against 4-bit and 8-bit base weights
+(`--q4-weights`, `--q8-weights`) to cooperative matrices, on a device that runs
+the cooperative-matrix kernels (below) with 16x16 matrices. `eval`, `generate`,
+`chat` and `serve` do so with 4-bit weights. `--task dpo` does not. The decoded weight and the input are then rounded to
 f16 and the sums are f32, so the outputs differ from the kernels above by that
 rounding, and a greedy reply can take another word once in a while. A pass with
 a value that f16 cannot hold runs again on the kernels above, which then stay in
