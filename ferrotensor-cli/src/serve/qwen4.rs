@@ -18,7 +18,7 @@ use super::{
     KEEP_ALIVE, MIN_CACHE_POSITIONS,
 };
 use crate::qwen4_run::{
-    self, build_run, ChatIds, Qwen4Input, Run, SlotsArg, Watcher, CLOSING_TOKENS,
+    self, build_run, overflowed, ChatIds, Qwen4Input, Run, SlotsArg, Watcher, CLOSING_TOKENS,
 };
 use crate::reply_text::stable_tail;
 use crate::{unmet, KernelTiming, Result};
@@ -667,7 +667,7 @@ impl Backend {
         }
         // Save the state when the prompt passes the end of the system
         // message, unless a file for it is already there.
-        let save_at = boundary
+        let mut save_at = boundary
             .filter(|&end| from < end)
             .filter(|&end| self.cache.as_ref().is_some_and(|c| !c.has(&ids[..end])));
         run.reused = from;
@@ -691,18 +691,28 @@ impl Backend {
             let chunk = &ids[at..(at + width).min(stop)];
             #[cfg(test)]
             super::refuse_when_due(&self.ctx, &self.engine);
+            let scope = self.engine.begin_coop_overflow_scope(&self.ctx);
             // Only the end of the prompt needs logits; the chunks before it
             // run for their state.
-            if at + chunk.len() == ids.len() || self.prefill_chunk <= 1 {
-                logits = self.model.prefill_chunked(
-                    &self.ctx,
-                    &self.engine,
-                    chunk,
-                    self.prefill_chunk,
-                )?;
+            let (ctx, engine, width) = (&self.ctx, &self.engine, self.prefill_chunk);
+            let ran = if at + chunk.len() == ids.len() || width <= 1 {
+                self.model.prefill_chunked(ctx, engine, chunk, width)
             } else {
-                self.model
-                    .advance_chunked(&self.ctx, &self.engine, chunk, self.prefill_chunk)?;
+                let ran = self.model.advance_chunked(ctx, engine, chunk, width);
+                ran.map(|()| Vec::new())
+            };
+            // A value that became NaN can end the chunk with an error of the
+            // router, so the counter is read after an error too.
+            match (overflowed(ctx, engine, scope), ran) {
+                (Ok(true), _) if !ctx.lost_work() => {
+                    // The recurrent states keep what the chunk wrote, so the
+                    // whole text runs again, before any state of it is saved.
+                    self.reset_state();
+                    (at, run.reused) = (0, 0);
+                    continue;
+                }
+                (Err(unread), Ok(_)) => return Err(unread),
+                (_, ran) => logits = ran?,
             }
             self.history.extend_from_slice(chunk);
             at += chunk.len();
@@ -714,6 +724,7 @@ impl Backend {
                 let started = Instant::now();
                 self.save_prefix(&ids[..at]);
                 saving += started.elapsed();
+                save_at = None;
             }
             if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 run.timed_out = true;
@@ -885,6 +896,53 @@ mod tests {
         assert_eq!((hello(0).0, files()), (good.clone(), 1));
         assert_eq!((hello(2).0 .0, hello(0).0), (500, good));
         std::fs::remove_dir_all(&states).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
+    fn a_prompt_with_an_overflow_runs_again_from_its_first_token() {
+        let Some(model) = std::env::var_os("FERROTENSOR_QWEN4_TINY_MODEL") else {
+            eprintln!("skipped: FERROTENSOR_QWEN4_TINY_MODEL names no model");
+            return;
+        };
+        let states = std::env::temp_dir().join(format!("ft-overflow-{}", std::process::id()));
+        let flags = ["--prompt-cache-min-tokens", "1", "--prefill-chunk", "24"];
+        let mut args = super::super::tests::serve_args(&flags);
+        (args.model.model, args.qwen4.context) = (model.into(), 256);
+        (args.qwen4.expert_slots, args.prompt_cache) = (SlotsArg::Fixed(4), Some(states.clone()));
+        let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
+        // The replies of two turns, the tokens that the model has run after them, and the saved
+        // state. In the turn `at` the chunk `chunk` has a value that f16 cannot hold.
+        let talk = |(at, chunk): (usize, usize)| {
+            let mut backend = pollster::block_on(Backend::load(&args, &input, "tiny")).unwrap();
+            let mut messages = vec![
+                serde_json::json!({"role": "system", "content": "Be short."}),
+                serde_json::json!({"role": "user", "content": "hi"}),
+            ];
+            let replies = [0, 1].map(|turn| {
+                let body =
+                    serde_json::json!({"messages": messages, "max_tokens": 5, "temperature": 0});
+                let request = ChatRequest::parse(body.to_string().as_bytes(), &defaults()).unwrap();
+                crate::OVERFLOW_AT.set(if turn == at { chunk } else { 0 });
+                let (status, text) = super::super::tests::ask(0, request, |job| {
+                    assert_eq!(backend.answer(job), None);
+                });
+                let left = crate::OVERFLOW_AT.get();
+                assert_eq!((status, left), (200, 0), "turn {at}, chunk {chunk}: {text}");
+                messages.push(serde_json::json!({"role": "assistant", "content": text}));
+                messages.push(serde_json::json!({"role": "user", "content": "more"}));
+                text
+            });
+            let mut files = std::fs::read_dir(&states).unwrap();
+            let state = std::fs::read(files.next().unwrap().unwrap().path()).unwrap();
+            std::fs::remove_dir_all(&states).unwrap();
+            (replies, backend.history, state)
+        };
+        let calm = talk((0, 0));
+        // Before the state of the system message is saved, after it, and in the next turn.
+        for at in [(0, 1), (0, 4), (1, 1)] {
+            assert!(talk(at) == calm, "{at:?}");
+        }
     }
 
     #[test]
