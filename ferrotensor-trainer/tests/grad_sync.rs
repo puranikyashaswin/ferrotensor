@@ -233,18 +233,6 @@ fn assert_steps_match(got: &[WindowStats], want: &[WindowStats], label: &str) {
 fn skipped_windows_use_new_folders_and_match_one_process() {
     let dir = TempDir::new("grad-sync-skip");
     write_tiny_llama(dir.path());
-    let mut reference_opts = RunOptions::one_process(WINDOWS);
-    reference_opts.scale = Some(OVERFLOW_SCALE);
-    let reference = run_rank(dir.path(), reference_opts).expect("one process run");
-    assert!(
-        reference.steps.iter().any(|s| !s.optimizer_step),
-        "no window was skipped"
-    );
-    assert!(
-        reference.steps.iter().any(|s| s.optimizer_step),
-        "no window was taken"
-    );
-
     let sync = dir.path().join("sync");
     std::fs::create_dir_all(&sync).expect("sync dir");
     let ranks = run_pair(dir.path(), |rank| RunOptions {
@@ -257,8 +245,15 @@ fn skipped_windows_use_new_folders_and_match_one_process() {
         optimizer_steps: 0,
         reversed: false,
     });
+    // One process runs a window again where two skip it, so it has only those they take.
+    let taken = ranks[0].steps.iter().filter(|s| s.optimizer_step).count();
+    assert!(0 < taken && taken < WINDOWS, "{taken} windows were taken");
+    let mut reference_opts = RunOptions::one_process(taken);
+    reference_opts.scale = Some(OVERFLOW_SCALE);
+    let reference = run_rank(dir.path(), reference_opts).expect("one process run");
 
-    for (rank, run) in ranks.iter().enumerate() {
+    for (rank, mut run) in ranks.into_iter().enumerate() {
+        run.steps.retain(|s| s.optimizer_step);
         assert_steps_match(&run.steps, &reference.steps, &format!("rank {rank}"));
         assert_eq!(
             run.optimizer_steps, reference.optimizer_steps,

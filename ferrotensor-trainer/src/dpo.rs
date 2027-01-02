@@ -1083,6 +1083,10 @@ impl Trainer {
         beta: f32,
         train_params: &[Tensor],
     ) -> Result<Vec<DpoStats>, TrainError> {
+        let own = chunk.to_vec();
+        self.keep(chunk.len(), move |t, params| {
+            t.train_dpo_chunk(&own, beta, params).map(drop)
+        });
         let padded = PaddedPairs::new(chunk, self.length_bucket);
         let rows = padded.rows();
         let (targets, masks) = (&padded.targets, &padded.masks);
@@ -1157,9 +1161,10 @@ impl Trainer {
         drop(tag);
 
         let mut out: Vec<DpoStats> = pairs.iter().map(DpoStats::from_pair).collect();
+        self.losses_finite &= pairs.iter().all(|pair| pair.loss.loss.is_finite());
 
         self.step_in_accum += chunk.len();
-        if self.step_in_accum >= self.grad_accum_steps {
+        if self.step_in_accum >= self.grad_accum_steps && !self.running_again {
             let sequences = std::mem::take(&mut self.step_in_accum);
             let mut step = StepStats {
                 loss: 0.0,

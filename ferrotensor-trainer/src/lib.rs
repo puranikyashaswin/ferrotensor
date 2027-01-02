@@ -168,6 +168,12 @@ pub struct Trainer {
     optimizer_step_count: usize,
     /// Stops the run when it can no longer train (see [`StallGuard`]).
     pub stall_guard: StallGuard,
+    /// The passes of the open window and their sequences.
+    kept: Vec<(usize, Pass)>,
+    /// Whether the kept passes run again, so that the last one does not end the window.
+    running_again: bool,
+    /// Whether the losses of the open window are finite.
+    losses_finite: bool,
     /// Optimizer steps skipped in a row for a non-finite gradient norm.
     skipped_in_a_row: u32,
     /// Whether those skips turned the cooperative-matrix kernels off.
@@ -208,8 +214,12 @@ struct PendingStep {
     fused: bool,
 }
 
-/// Optimizer steps skipped in a row after which the cooperative-matrix
-/// kernels are turned off and training continues on the f32 kernels.
+/// A forward and backward pass of a window, to run it again on the same rows.
+type Pass = Box<dyn Fn(&mut Trainer, &[Tensor]) -> Result<(), TrainError>>;
+
+/// Optimizer steps skipped in a row with a loss that is not finite, after
+/// which the cooperative-matrix kernels are turned off and training continues
+/// on the f32 kernels.
 pub const COOP_FALLBACK_SKIPS: u32 = 3;
 
 /// The most sequences in a micro-batch that is padded to a multiple of
@@ -317,6 +327,9 @@ impl Trainer {
             fused_optim: None,
             optimizer_step_count: 0,
             stall_guard: StallGuard::default(),
+            kept: Vec::new(),
+            running_again: false,
+            losses_finite: true,
             skipped_in_a_row: 0,
             coop_disabled: false,
             pending_rows: Vec::new(),
@@ -531,6 +544,10 @@ impl Trainer {
                 .collect(),
             None => vec![1u8; len],
         };
+        let row = (inputs.clone(), targets.clone(), mask.clone());
+        self.keep(1, move |t, params| {
+            t.train_sequence(&row.0, &row.1, Some(&row.2), params)
+        });
         let pad = inputs.last().copied().unwrap_or(0);
         inputs.resize(padded_len, pad);
         targets.resize(padded_len, pad);
@@ -762,10 +779,72 @@ impl Trainer {
         drop(tag);
 
         self.step_in_accum += sequences;
-        if self.step_in_accum >= self.grad_accum_steps {
+        if self.step_in_accum >= self.grad_accum_steps && !self.running_again {
             self.finish_window(train_params)?;
         }
         Ok(())
+    }
+
+    /// Keeps a `pass` of the window over `sequences`. Processes that average their gradients skip a
+    /// step instead of running it again: each of them knows only its own losses.
+    fn keep(
+        &mut self,
+        sequences: usize,
+        pass: impl Fn(&mut Self, &[Tensor]) -> Result<(), TrainError> + 'static,
+    ) {
+        if self.step_in_accum == 0 {
+            self.kept.clear();
+            self.losses_finite = true;
+        }
+        if self.scaler.is_some() && self.distributed_grad_sync.is_none() {
+            self.kept.push((sequences, Box::new(pass)));
+        }
+    }
+
+    /// The gradients of a window of `sequences` and their norm. When that is not finite but the
+    /// losses are, the window runs again at a lower loss scale, until it fits or the scale is 1.
+    fn window_norm(
+        &mut self,
+        train_params: &[Tensor],
+        sequences: usize,
+    ) -> Result<(Option<PendingStep>, f32), TrainError> {
+        loop {
+            let mut pending = self.dispatch_grad_norm(train_params, sequences)?;
+            let partials = pending.as_mut().and_then(|step| step.partials.take());
+            let norm = self.read_losses_and_norm(partials);
+            // A window resumed from a checkpoint is not kept as a whole.
+            let whole = self.kept.iter().map(|(n, _)| n).sum::<usize>() == sequences;
+            let may_run = !norm.is_finite() && self.losses_finite && whole;
+            if !may_run || !self.scaler.as_mut().is_some_and(GradScaler::back_off) {
+                return Ok((pending, norm));
+            }
+            drop(pending);
+            log::info!("the gradients overflowed: the step runs again at half the loss scale");
+            self.optimizer.zero_grad(train_params);
+            let stats = self.deferred.len();
+            self.running_again = true;
+            let mut passes = std::mem::take(&mut self.kept).into_iter();
+            let ran = passes.try_for_each(|(_, pass)| pass(self, train_params));
+            self.running_again = false;
+            self.step_in_accum = 0;
+            // The losses are those of the first time.
+            self.deferred.truncate(stats);
+            ran?;
+            self.average_open_window(train_params, sequences);
+        }
+    }
+
+    /// Makes the gradients of a window that ends before it is full the mean of its `sequences`,
+    /// each of which added `1 / grad_accum_steps` of its own.
+    fn average_open_window(&self, train_params: &[Tensor], sequences: usize) {
+        if sequences < self.grad_accum_steps {
+            let rescale = self.grad_accum_steps as f32 / sequences as f32;
+            for param in train_params {
+                if let Some(grad) = param.grad.borrow().as_ref() {
+                    self.engine.gradient_scale(&self.ctx, grad, rescale);
+                }
+            }
+        }
     }
 
     /// Takes the optimizer step of the open window, puts it into the stats of
@@ -774,14 +853,11 @@ impl Trainer {
         let sequences = std::mem::take(&mut self.step_in_accum);
         // The norm is dispatched before the losses are read, so one
         // readback brings both and the step waits for the GPU once.
-        let mut pending = self.dispatch_grad_norm(train_params, sequences);
-        let partials = match &mut pending {
-            Ok(Some(step)) => step.partials.take(),
-            _ => None,
-        };
-        let scaled_norm = self.read_losses_and_norm(partials);
+        let window = self.window_norm(train_params, sequences);
+        // Still there after an error.
+        self.read_pending_losses();
         let mut stats = self.deferred.pop().map_or(EMPTY_STATS, |d| d.stats);
-        let applied = pending.and_then(|pending| match pending {
+        let applied = window.and_then(|(pending, scaled_norm)| match pending {
             Some(pending) => self.apply_update(train_params, pending, scaled_norm, &mut stats),
             None => Ok(()),
         });
@@ -821,14 +897,8 @@ impl Trainer {
                 *param.grad.borrow_mut() = Some(zeros);
             }
         } else if sync.is_none() {
-            // Each sequence added `1 / grad_accum_steps` of its gradient.
             // Between processes the average makes up for that.
-            let rescale = self.grad_accum_steps as f32 / self.step_in_accum as f32;
-            for param in train_params {
-                if let Some(grad) = param.grad.borrow().as_ref() {
-                    self.engine.gradient_scale(&self.ctx, grad, rescale);
-                }
-            }
+            self.average_open_window(train_params, self.step_in_accum);
         }
         self.finish_window(train_params)?;
         Ok(self.take_read_stats())
@@ -863,6 +933,7 @@ impl Trainer {
         for d in &mut self.deferred {
             if let Some((index, rows)) = d.rows.take() {
                 d.stats.loss = mean_loss(&read[index][rows], d.stats.tokens);
+                self.losses_finite &= d.stats.loss.is_finite();
             }
         }
         self.pending_rows.clear();
@@ -908,11 +979,11 @@ impl Trainer {
     }
 
     /// Counts a skipped optimizer step, and after
-    /// [`COOP_FALLBACK_SKIPS`] in a row, or one at a loss scale that cannot
-    /// fall further, turns the cooperative-matrix kernels off. A forward
-    /// activation past the f16 range overflows whatever the scale, so every
-    /// step would be skipped; the f32 kernels have no such limit. The skipped
-    /// steps stay counted by the scaler.
+    /// [`COOP_FALLBACK_SKIPS`] in a row with a loss that is not finite, or one
+    /// at a loss scale that cannot fall further, turns the cooperative-matrix
+    /// kernels off. A forward activation past the f16 range overflows whatever
+    /// the scale, so every step would be skipped; the f32 kernels have no such
+    /// limit. The skipped steps stay counted by the scaler.
     fn note_skipped_step(&mut self) {
         self.skipped_in_a_row += 1;
         if !self.engine.coop_matmul_active() {
@@ -922,7 +993,7 @@ impl Trainer {
             .scaler
             .as_ref()
             .is_some_and(|s| s.scale_factor() <= 1.0);
-        if self.skipped_in_a_row >= COOP_FALLBACK_SKIPS || at_floor {
+        if self.skipped_in_a_row >= COOP_FALLBACK_SKIPS && !self.losses_finite || at_floor {
             self.engine.disable_coop();
             self.coop_disabled = true;
             log::warn!(
@@ -952,11 +1023,10 @@ impl Trainer {
         sequences: usize,
         stats: &mut StepStats,
     ) -> Result<(), TrainError> {
-        let Some(mut pending) = self.dispatch_grad_norm(train_params, sequences)? else {
-            return Ok(());
-        };
-        let scaled_norm = self.read_losses_and_norm(pending.partials.take());
-        self.apply_update(train_params, pending, scaled_norm, stats)
+        match self.window_norm(train_params, sequences)? {
+            (Some(pending), norm) => self.apply_update(train_params, pending, norm, stats),
+            (None, _) => Ok(()),
+        }
     }
 
     /// The sync settings with the folder of this run, which the processes
@@ -1190,6 +1260,15 @@ impl Trainer {
         chunk: &[(&[u32], &[u32], &[u8])],
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
+        let own = |s: &(&[u32], &[u32], &[u8])| (s.0.to_vec(), s.1.to_vec(), s.2.to_vec());
+        let rows: Vec<_> = chunk.iter().map(own).collect();
+        self.keep(chunk.len(), move |t, params| {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|r| (&r.0[..], &r.1[..], &r.2[..]))
+                .collect();
+            t.train_chunk(&rows, params)
+        });
         let longest = chunk
             .iter()
             .map(|s| s.0.len().min(s.1.len()))

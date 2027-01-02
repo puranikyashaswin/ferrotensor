@@ -197,6 +197,17 @@ impl GradScaler {
         (!overflowed).then_some(factor)
     }
 
+    /// Lowers the scale as an overflow does, for the same rows to run again. `false` when it
+    /// cannot fall further.
+    pub(crate) fn back_off(&mut self) -> bool {
+        let before = self.scale;
+        if self.enabled {
+            self.scale = (before * self.backoff_factor).max(1.0);
+            self.consecutive_good_steps = 0;
+        }
+        self.scale < before
+    }
+
     /// Optimizer steps skipped because the gradients overflowed.
     pub fn skipped_steps(&self) -> u64 {
         self.skipped_steps
