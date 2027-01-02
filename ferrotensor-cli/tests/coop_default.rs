@@ -835,60 +835,64 @@ fn an_f16_overflow_on_4_bit_weights_gives_the_reply_of_the_f32_kernels() {
     }
 }
 
-/// Three clients that ask at the same moment get the replies that each gets alone on the f32
-/// kernels, also where values leave f16. That their steps are shared is what
-/// `clients_in_one_step_on_4_bit_weights_get_their_own_replies` counts.
+/// Messages of 24 words from the given one on, and the greedy replies of transformers 5.26.0 to
+/// them on the tiny chat model with these norm weights, its 4-bit weights decoded. At every token
+/// the best two are more than 0.1 standard deviations of the logits apart, so the rounding to f16
+/// leaves the order alone.
+const REPLIES: [(f32, [(usize, &str); 3]); 2] = [
+    (
+        30.0,
+        [
+            (18, "w48 w50 w26 </s> w20 w55 w53 w26 </s> w52 w4 w48"),
+            (15, "w26 <pad> w39 w54 w28 w60 w12 w25 w39 w9 w28 w11"),
+            (32, "<pad> w51 w39 w56 w54 w39 w8 w20 w39 w39 w39 <pad>"),
+        ],
+    ),
+    (
+        1.0e5,
+        [
+            (21, "w39 w24 w32 w54 w28 w39 w20 w7 w27 w50 w53 w26"),
+            (10, "w55 w59 <pad> <pad> w22 w36 w11 w11 w21 w32 <pad> w11"),
+            (18, "w48 w50 w26 </s> w20 w55 w53 w26 </s> w52 w4 w48"),
+        ],
+    ),
+];
+
+/// Three clients that ask at the same moment get their own replies, also where values leave f16.
+/// That they share their steps is what `clients_in_one_step_on_4_bit_weights_get_their_own_replies`
+/// counts.
 #[test]
 #[ignore = "needs a GPU"]
-fn clients_at_once_on_4_bit_weights_get_their_own_replies() {
-    let name = "clients_at_once_on_4_bit_weights_get_their_own_replies";
+fn clients_at_once_on_4_bit_weights_get_the_replies_of_transformers() {
+    let name = "clients_at_once_on_4_bit_weights_get_the_replies_of_transformers";
     let cache = common::TempDir::new("coop-clients");
     if !runs_16x16_by_default(name, cache.path()) {
         return;
     }
     let flags = ["--vram-mib", "4096", "--cache-gb", "100"];
-    // With norm weights of 1 this model says the same to everybody.
-    for (norm, overflows) in [(30.0, false), (1.0e5, true)] {
+    // The attention stays on its f32 kernels, so only a product can overflow.
+    let set = [("FERROTENSOR_FLASH_COOP", "0")];
+    for (norm, replies) in REPLIES {
         let model = chat_model_dir("coop-clients-model", norm);
-        let serve = |quant| {
-            let set = [
-                ("FERROTENSOR_FLASH_COOP", "0"),
-                ("FERROTENSOR_COOP_QUANT", quant),
-            ];
-            let environment = |command: &mut Command| choose(command, cache.path(), &set);
-            common::Server::start_with(
-                model.path(),
-                &[&flags[..], &FOUR_BITS].concat(),
-                environment,
-            )
-        };
-        let messages = [5, 17, 29].map(|first| {
-            let words: Vec<String> = (first..first + 24).map(|i| format!("w{i}")).collect();
-            words.join(" ")
-        });
-        let scalar = serve("0");
-        let alone = messages
-            .each_ref()
-            .map(|message| served_reply(&scalar.addr, message, 32));
-        scalar.stop();
-        let different = alone[0] != alone[1] && alone[1] != alone[2] && alone[0] != alone[2];
-        assert!(different, "{alone:?}");
-        let server = serve("");
-        let start = std::sync::Barrier::new(messages.len());
-        let together = std::thread::scope(|scope| {
-            let clients = messages.each_ref().map(|message| {
+        let environment = |command: &mut Command| choose(command, cache.path(), &set);
+        let flags = [&flags[..], &FOUR_BITS].concat();
+        let server = common::Server::start_with(model.path(), &flags, environment);
+        let start = std::sync::Barrier::new(replies.len());
+        let got = std::thread::scope(|scope| {
+            let clients = replies.map(|(first, _)| {
                 let (start, addr) = (&start, &server.addr);
                 scope.spawn(move || {
+                    let words: Vec<_> = (first..first + 24).map(|i| format!("w{i}")).collect();
                     start.wait();
-                    served_reply(addr, message, 32)
+                    served_reply(addr, &words.join(" "), 12)
                 })
             });
             clients.map(|client| client.join().expect("a client"))
         });
         let log = server.stop();
-        assert_eq!(together, alone, "norm {norm}");
+        assert_eq!(got, replies.map(|(_, reply)| reply), "norm {norm}");
         let warned = log.contains("f16 overflow in cooperative");
-        assert_eq!(warned, overflows, "norm {norm}: {log}");
+        assert_eq!(warned, norm > 65_504.0, "norm {norm}: {log}");
     }
 }
 
