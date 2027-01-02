@@ -859,8 +859,8 @@ const REPLIES: [(f32, [(usize, &str); 3]); 2] = [
 ];
 
 /// Three clients that ask at the same moment get their own replies, also where values leave f16.
-/// That they share their steps is what `clients_in_one_step_on_4_bit_weights_get_their_own_replies`
-/// counts.
+/// That they share their steps is what
+/// `clients_in_one_step_on_4_bit_weights_get_the_replies_of_transformers` counts.
 #[test]
 #[ignore = "needs a GPU"]
 fn clients_at_once_on_4_bit_weights_get_the_replies_of_transformers() {

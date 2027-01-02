@@ -1394,95 +1394,100 @@ mod tests {
         steps
     }
 
-    /// Three clients in one step on 4-bit weights get the replies that each gets alone on the f32
-    /// kernels, also when the step has values that f16 cannot hold. Where the device has 16x16
-    /// matrices the products of the step run on them.
+    /// Requests of [`ask`] and the replies of transformers 5.26.0 to them on the tiny model with
+    /// these norm weights, its 4-bit weights decoded. The best two tokens are always more than
+    /// 0.06 standard deviations of the logits apart, so the rounding to f16 changes none.
+    const REPLIES: [(f32, [(usize, [u32; 12]); 3]); 2] = [
+        (
+            30.0,
+            [
+                (2, [76, 102, 127, 57, 75, 127, 248, 157, 167, 185, 212, 92]),
+                (
+                    8,
+                    [117, 185, 185, 185, 185, 117, 185, 117, 185, 185, 185, 184],
+                ),
+                (
+                    20,
+                    [185, 185, 185, 185, 185, 127, 127, 127, 127, 127, 127, 127],
+                ),
+            ],
+        ),
+        (
+            1.0e5,
+            [
+                (
+                    24,
+                    [185, 106, 185, 106, 185, 185, 185, 76, 76, 185, 232, 237],
+                ),
+                (28, [185, 185, 9, 185, 185, 51, 185, 185, 185, 57, 51, 185]),
+                (
+                    36,
+                    [185, 185, 185, 185, 185, 185, 185, 185, 185, 185, 185, 127],
+                ),
+            ],
+        ),
+    ];
+
+    /// Three clients in one step on 4-bit weights get their own replies, also when the step has
+    /// values that f16 cannot hold. Where the device has 16x16 matrices its products run on them.
     #[test]
     #[ignore = "needs a GPU"]
-    fn clients_in_one_step_on_4_bit_weights_get_their_own_replies() {
-        // Both norm weights give three different replies, and the larger one values past f16.
-        for (norm, overflows) in [(30.0f32, false), (1.0e5, true)] {
-            let dir = std::env::temp_dir().join(format!("ft-q4-step-{}", std::process::id()));
-            let served = |takes: bool| {
-                let mut base = crate::tests::tiny_base_ctx(&dir, false, 512);
-                let group = crate::Q4Group::new(16).unwrap();
-                base.q4 = Some(crate::Q4Selection {
-                    group,
-                    ..crate::Q4Selection::default()
-                });
-                // The attention stays on its f32 kernels, so only a product can overflow.
-                base.engine.set_flash_coop(false);
-                if takes {
-                    crate::set_up(&mut base, None, crate::Task::Generate, false);
-                } else {
-                    base.engine.set_coop_routed(false);
+    fn clients_in_one_step_on_4_bit_weights_get_the_replies_of_transformers() {
+        let dir = std::env::temp_dir().join(format!("ft-q4-step-{}", std::process::id()));
+        for (norm, wanted) in REPLIES {
+            let mut base = crate::tests::tiny_base_ctx(&dir, false, 512);
+            base.q4 = Some(crate::Q4Selection {
+                group: crate::Q4Group::new(16).unwrap(),
+                ..crate::Q4Selection::default()
+            });
+            crate::set_up(&mut base, None, crate::Task::Generate, false);
+            // The attention stays on its f32 kernels, so only a product can overflow.
+            base.engine.set_flash_coop(false);
+            let model = crate::build_with_adapter(&base, None).unwrap();
+            for (name, weight) in model.named_params() {
+                if name.ends_with("layernorm.weight") {
+                    let values = weight.data.shape.iter().product();
+                    let bytes = vec![norm.to_le_bytes(); values].concat();
+                    weight.data.write_data(&base.ctx, &bytes);
                 }
-                let model = crate::build_with_adapter(&base, None).unwrap();
-                for (name, weight) in model.named_params() {
-                    if name.ends_with("layernorm.weight") {
-                        let values = weight.data.shape.iter().product();
-                        let bytes: Vec<u8> = vec![norm.to_le_bytes(); values].concat();
-                        weight.data.write_data(&base.ctx, &bytes);
-                    }
-                }
-                (base, model)
-            };
-            let run = |(base, model): &(Loaded, Lfm2Model), clients: &[usize]| {
-                let cache = cache_of(base, model, 64);
-                let (rows, outputs) =
-                    step_row_limits(model, &model.layer_shapes().unwrap(), &base.ctx);
-                let (alone, minute) = (
-                    SoloState::new(KvCacheDtype::F32, 0, 0, 512),
-                    Duration::from_secs(60),
-                );
-                let mut floor =
-                    Floor::new(base, model, cache, alone, vec![], minute, rows, outputs);
-                let steps = fail_steps(&mut floor, false, |_, _| false);
-                let (queue, asks) = mpsc::sync_channel(clients.len());
-                let ask_of = |&i: &usize| {
-                    let (asked, inbox) = ask(i, 12);
-                    queue.try_send(asked).ok().unwrap();
-                    inbox
-                };
-                let inboxes: Vec<_> = clients.iter().map(ask_of).collect();
-                drop(queue);
-                floor.run(&asks).unwrap();
+            }
+            let cache = cache_of(&base, &model, 64);
+            let (rows, outputs) =
+                step_row_limits(&model, &model.layer_shapes().unwrap(), &base.ctx);
+            let alone = SoloState::new(KvCacheDtype::F32, 0, 0, 512);
+            let minute = Duration::from_secs(60);
+            let mut floor = Floor::new(&base, &model, cache, alone, vec![], minute, rows, outputs);
+            let steps = fail_steps(&mut floor, false, |_, _| false);
+            let (queue, asks) = mpsc::sync_channel(wanted.len());
+            let inboxes = wanted.map(|(i, _)| {
+                let (asked, inbox) = ask(i, 12);
+                queue.try_send(asked).ok().unwrap();
+                inbox
+            });
+            drop(queue);
+            let on_matrices = base.engine.coop_quant_active();
+            let before = base.engine.coop_dispatches();
+            floor.run(&asks).unwrap();
+            for ((i, reply), inbox) in wanted.iter().zip(&inboxes) {
                 let token = |event| match event {
                     Event::Token(id) => Some(id),
                     _ => None,
                 };
-                let replies: Vec<Vec<u32>> = inboxes
-                    .iter()
-                    .map(|inbox| inbox.try_iter().filter_map(token).collect())
-                    .collect();
-                let shared = steps.borrow().iter().filter(|(n, _)| *n == 3).count();
-                (replies, shared)
-            };
-            // Even numbers ask for the greedy reply.
-            let clients = [0, 2, 4];
-            let scalar = served(false);
-            let wanted: Vec<_> = clients
-                .iter()
-                .map(|&i| run(&scalar, &[i]).0.remove(0))
-                .collect();
-            let different = wanted[0] != wanted[1] && wanted[1] != wanted[2];
-            assert!(different && wanted[0] != wanted[2], "{wanted:?}");
-            let together = served(true);
-            let engine = &together.0.engine;
-            let (on_matrices, before) = (engine.coop_quant_active(), engine.coop_dispatches());
-            let (replies, shared) = run(&together, &clients);
-            assert_eq!(replies, wanted, "norm {norm}");
-            assert!(replies.iter().all(|reply| reply.len() == 12), "{replies:?}");
+                let got: Vec<u32> = inbox.try_iter().filter_map(token).collect();
+                assert_eq!(got, reply, "norm {norm}, request {i}");
+            }
+            let shared = steps.borrow().iter().filter(|(n, _)| *n == 3).count();
             assert_eq!(shared, 12, "steps with all three clients");
             if on_matrices {
-                assert!(engine.coop_dispatches() > before);
+                assert!(base.engine.coop_dispatches() > before);
                 // An overflow turns the kernels off.
-                assert_eq!(engine.coop_matmul_active(), !overflows, "norm {norm}");
+                let overflowed = !base.engine.coop_matmul_active();
+                assert_eq!(overflowed, norm > 65_504.0, "norm {norm}");
             } else {
                 eprintln!("no 16x16 matrices here: the steps of norm {norm} ran on f32 kernels");
             }
-            std::fs::remove_dir_all(&dir).unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The step after the first refused try for more than `room` conversations: the first step
