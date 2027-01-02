@@ -181,7 +181,7 @@ impl Coop {
         coop.quant = std::sync::atomic::AtomicBool::new(quant_env.unwrap_or(false));
         // Emulated test engines skip the on-disk self-check cache.
         coop.quant_checked = std::sync::atomic::AtomicBool::new(true);
-        // The attention kernels have no emulation.
+        // A test of attention puts `FlashCoop::emulating` here.
         coop.flash = None;
         // The plans of a discrete GPU are the ones to check.
         coop.tuned = true;

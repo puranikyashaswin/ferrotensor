@@ -45,11 +45,13 @@ const ATTENTION_TOLERANCE: f32 = 1e-2;
 /// kernel rounds `a` to f16 (2^-11 per element), the scalar one does not.
 const MATMUL_TOLERANCE: f32 = 2e-2;
 
-/// Absolute error the coop attention may have against the scalar one on
-/// inputs in [-1, 1]: Q, K, V and P are rounded to f16.
+/// Absolute error the coop attention may have against the scalar one in probe 4 of the
+/// calibration, on inputs in [-1, 1]: Q, K, V and P are rounded to f16. The first-use check has
+/// [`ATTENTION_TOLERANCE`].
 pub(crate) const FLASH_TOLERANCE: f32 = 3e-2;
 
-/// The same for the attention over pages. One key too many among 100 moves a value by more.
+/// Absolute error the coop attention over pages may have against the kernel it replaces, on
+/// inputs in [-1, 1]. One key too many among 100 moves a value by more.
 const PAGED_TOLERANCE: f32 = 1e-3;
 
 /// What the check found.
@@ -289,7 +291,8 @@ impl ComputeEngine {
 
     /// Runs coop flash attention for heads of `d` values and the plain kernels on the same
     /// inputs as a training step does: forward, then backward, with the rotation in the kernel.
-    /// 80 rows end inside a tile of 64 and of 32.
+    /// 80 rows end inside a tile of 64 and of 32. The kernels may count no f16 overflow: a count
+    /// makes training skip its step and a reply run again on the f32 kernels.
     async fn coop_flash_check(
         &self,
         ctx: &WgpuContext,
@@ -310,6 +313,7 @@ impl ComputeEngine {
             ..AttentionOptions::default()
         };
         let rope = (10_000.0, 0, None);
+        let overflows = self.coop_f16_overflows(ctx).await?;
         let (was_on, before) = (self.flash_coop_active(), self.flash_coop_runs());
         let was_refused = flash.refused(d).swap(false, Relaxed);
         // Safe to toggle on self: every caller outside tests runs the first-use
@@ -345,6 +349,17 @@ impl ComputeEngine {
         for (coop, plain) in coop.iter().zip(&plain) {
             let (err, peak) = compare(&coop.to_vec(ctx).await?, &plain.to_vec(ctx).await?);
             worst = worst.max(err / peak.max(f32::MIN_POSITIVE));
+        }
+        let grown = self
+            .coop_f16_overflows(ctx)
+            .await?
+            .saturating_sub(overflows);
+        if grown > 0 {
+            return Ok(CheckResult {
+                name: format!("{name}, f16 overflows on in-range inputs"),
+                max_abs_err: grown as f32,
+                tolerance: 0.0,
+            });
         }
         Ok(CheckResult {
             name,
@@ -823,7 +838,7 @@ impl ComputeEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::super::autotune_cache::header_text;
+    use super::super::{autotune_cache::header_text, Coop, Frag};
     use super::*;
 
     fn header() -> String {
@@ -1228,5 +1243,47 @@ mod tests {
             assert!(!flash.expect("emulated").refused(wrong).load(Relaxed));
             std::fs::remove_dir_all(&dir).expect("remove temp dir");
         }
+    }
+
+    /// The results are right and the counter still grows.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn attention_that_counts_overflows_on_inputs_in_range_fails_its_check() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(mut engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            eprintln!(
+                "attention_that_counts_overflows_on_inputs_in_range_fails_its_check: skipped (adapter {} has 8x8 matrices or no shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+        if engine.flash_coop_available() {
+            eprintln!("attention_that_counts_overflows_on_inputs_in_range_fails_its_check: skipped, the wrong kernel is made for software");
+            return;
+        }
+        let counting = |_, text: String| {
+            let line = "    if (overflow) {\n        atomicAdd(&fc_overflows[0], 1u);\n";
+            assert!(text.contains(line));
+            text.replace(
+                line,
+                &format!("    atomicAdd(&fc_overflows[0], 1u);\n{line}"),
+            )
+        };
+        let flash = FlashCoop::emulating(&ctx, &counting);
+        engine.coop.as_mut().expect("emulated").flash = Some(flash);
+        for d in [64, 128] {
+            let result = pollster::block_on(engine.coop_flash_check(&ctx, d)).expect("check");
+            assert!(!result.passed(), "{result:?}");
+            assert!(result.name.contains("overflows"), "{result:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn attention_is_held_against_the_workgroup_memory_of_the_device() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let coop = Coop::with(&ctx, 160, Frag::Sixteen, false, None);
+        let limit = ctx.device.limits().max_compute_workgroup_storage_size;
+        assert_eq!(coop.flash.expect("attention kernels").room, limit);
     }
 }
