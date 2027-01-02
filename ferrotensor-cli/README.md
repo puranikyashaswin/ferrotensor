@@ -1727,9 +1727,10 @@ activations stay f32, so the activation memory does not shrink.
 The loss scaler (`GradScaler`) runs with the loss scaled by 65536: the loss
 gradient is scaled, the gradients are unscaled in the same read that
 computes the clip, and a step whose gradient norm is not finite runs again on
-the same rows at half the scale, until it fits. It is skipped, and leaves the
-weights and the optimizer state unchanged, when its loss is not finite either,
-when the scale is 1, and with `--world-size` above 1.
+the same rows at half the scale, until it fits; `loss_scaler.reruns` counts
+that. It is skipped, and leaves the weights and the optimizer state unchanged,
+when its loss is not finite either, when the scale is 1, with `--world-size`
+above 1, and in the window that a resumed run finds half full.
 The scale doubles after 2,000 clean steps, up to 2^24, and does not go below 1.
 The activations and the gradients are stored as f32, but a matmul on the
 cooperative kernel rounds its operands to f16, and dY is one of them in the

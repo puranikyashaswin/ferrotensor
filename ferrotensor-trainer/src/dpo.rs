@@ -1083,9 +1083,9 @@ impl Trainer {
         beta: f32,
         train_params: &[Tensor],
     ) -> Result<Vec<DpoStats>, TrainError> {
-        let own = chunk.to_vec();
-        self.keep(chunk.len(), move |t, params| {
-            t.train_dpo_chunk(&own, beta, params).map(drop)
+        self.keep(chunk.len(), || {
+            let own = chunk.to_vec();
+            Box::new(move |t, params| t.train_dpo_chunk(&own, beta, params).map(drop))
         });
         let padded = PaddedPairs::new(chunk, self.length_bucket);
         let rows = padded.rows();
