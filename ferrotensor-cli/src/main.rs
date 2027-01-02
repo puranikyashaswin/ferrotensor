@@ -2074,10 +2074,16 @@ async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Op
     }
     let now = base.engine.coop_f16_overflows(&base.ctx).await?;
     let grown = now.saturating_sub(before);
+    Ok(coop_off_after(&base.engine, grown).then_some(grown))
+}
+
+/// Whether `grown` values went past the f16 range in the cooperative-matrix kernels of `engine`:
+/// turns them off for the rest of the process then and warns once on stderr.
+fn coop_off_after(engine: &ComputeEngine, grown: u64) -> bool {
     if grown == 0 {
-        return Ok(None);
+        return false;
     }
-    base.engine.disable_coop();
+    engine.disable_coop();
     if !COOP_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
             "warning: {grown} values went past the f16 range in the cooperative-matrix \
@@ -2086,7 +2092,7 @@ async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Op
              without them)"
         );
     }
-    Ok(Some(grown))
+    true
 }
 
 /// The loss and token count of [`evaluate`], and how many f16 overflows made

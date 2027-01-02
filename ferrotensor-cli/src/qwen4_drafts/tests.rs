@@ -1,4 +1,5 @@
 use super::*;
+use crate::qwen4_run::{chunked_prompt, Watcher};
 use ferrotensor_graph::qwen4::{
     MtpChainOptions, PackSource, Qwen4Options, ReadAheadMode, ResidentOptions, WIDE_ROWS,
 };
@@ -447,6 +448,44 @@ fn a_reply_ends_at_the_stop_token_and_at_the_length_in_any_row() {
         }
     }
     assert!(ends >= 6, "only {ends} different stop tokens");
+}
+
+/// A pass with a value that f16 cannot hold runs again: a prompt from the start of the whole
+/// conversation, for its recurrent states cannot be taken back, and a pass of the reply alone.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_DRAFT_FIXTURE"]
+fn a_pass_that_runs_again_leaves_the_reply_as_it_is() {
+    let text: Vec<u32> = (0..15).map(|i| (i * 37 + 5) % VOCAB).collect();
+    let reply = |overflow_at: usize| {
+        let mut rig = Rig::before_the_prompt((8, MtpChainOptions::default()))?;
+        let (ctx, engine) = (rig.ctx.clone(), rig.engine.clone());
+        let mut watcher = Watcher::new(None, None, 3);
+        crate::OVERFLOW_AT.set(overflow_at);
+        for (turn, held, end) in [(1, 0, 6), (2, 6, text.len())] {
+            if held > 0 {
+                let after = rig.model.mtp_next(&ctx, &engine, text[held], false);
+                after.expect("the token after the turn before");
+            }
+            let (said, how) = ((&text[..end], held), (3, true));
+            rig.logits = chunked_prompt(&ctx, &engine, &mut rig.model, &mut watcher, said, how)
+                .expect("prompt");
+            let left = overflow_at.saturating_sub(turn);
+            assert_eq!(crate::OVERFLOW_AT.get(), left, "prompt {turn} was not read");
+        }
+        rig.model.start_resident_routing(&ctx).expect("mode");
+        rig.prompt.clone_from(&text);
+        let bits: Vec<u32> = rig.logits.iter().map(|v| v.to_bits()).collect();
+        let mut drafts = ModelDrafts::new(&ctx, &engine, &text);
+        let (ids, _) = rig.rows(&mut sampled(), (4, 12, VOCAB), &mut drafts);
+        Some((bits, ids, crate::OVERFLOW_AT.get()))
+    };
+    let Some(calm) = reply(0) else {
+        return;
+    };
+    // The prompts of two turns, then at least three passes of four rows.
+    for pass in 1..=5 {
+        assert_eq!(reply(pass), Some(calm.clone()), "pass {pass} runs again");
+    }
 }
 
 /// After passes with rows taken back, the first guess of a chain is the guess
