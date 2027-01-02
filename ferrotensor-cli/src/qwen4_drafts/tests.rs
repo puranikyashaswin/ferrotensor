@@ -488,6 +488,32 @@ fn a_pass_that_runs_again_leaves_the_reply_as_it_is() {
     }
 }
 
+/// A NaN can end a prompt with an error of the router, so an error hides no overflow: the prompt
+/// runs again then, and its own error comes back.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_DRAFT_FIXTURE"]
+fn a_prompt_that_ends_with_an_error_is_looked_at_too() {
+    let Some(mut rig) = Rig::before_the_prompt((8, MtpChainOptions::default())) else {
+        return;
+    };
+    let (ctx, engine) = (rig.ctx.clone(), rig.engine.clone());
+    let mut watcher = Watcher::new(None, None, 3);
+    crate::OVERFLOW_AT.set(1);
+    // The second chunk has a token that the model does not know.
+    let said = [5, 6, 7, 8, VOCAB, 9];
+    let ran = chunked_prompt(
+        &ctx,
+        &engine,
+        &mut rig.model,
+        &mut watcher,
+        (&said, 0),
+        (3, true),
+    );
+    let error = ran.expect_err("the token is refused").to_string();
+    assert!(error.contains("outside the vocabulary"), "{error}");
+    assert_eq!(crate::OVERFLOW_AT.get(), 0, "the counter was read");
+}
+
 /// After passes with rows taken back, the first guess of a chain is the guess
 /// of a head that saw every token by itself, with all experts and the whole
 /// output matrix; and the later guesses are those of a chain in that model.
