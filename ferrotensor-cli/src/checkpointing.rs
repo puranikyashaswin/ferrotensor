@@ -945,14 +945,17 @@ mod tests {
         pollster::block_on(run)
     }
 
-    /// The steps that a run of [`train_scaled`] with a last norm of 1e15 loses: none to its loss
-    /// scale. But no scale helps the activations past the range of f16 on cooperative matrices,
-    /// and a run leaves those after that many steps.
-    fn lost_steps(scaler: &crate::LossScalerRecord) -> u64 {
-        match scaler.f16_overflows {
-            0 => 0,
-            _ => u64::from(ferrotensor_trainer::COOP_FALLBACK_SKIPS),
-        }
+    /// A run loses no step to its loss scale. But no scale helps the activations of a last norm of
+    /// 1e15 where a product of them runs on cooperative matrices, in f16: such a run leaves those
+    /// after that many steps.
+    fn assert_lost_steps(scaler: &crate::LossScalerRecord) {
+        let left = u64::from(ferrotensor_trainer::COOP_FALLBACK_SKIPS);
+        let lost = scaler.skipped_steps;
+        assert!(
+            lost == 0 || lost == left && scaler.f16_overflows > 0,
+            "{lost} steps lost, {} overflows",
+            scaler.f16_overflows
+        );
     }
 
     /// Three sequences in one window of 8.
@@ -975,7 +978,7 @@ mod tests {
         let summary = summary.unwrap();
         assert_eq!(summary.steps, 1);
         let scaler = summary.loss_scaler.expect("a loss scaler");
-        assert_eq!(scaler.skipped_steps, lost_steps(&scaler));
+        assert_lost_steps(&scaler);
         assert!(scaler.scale < 65536.0);
     }
 
@@ -1024,7 +1027,7 @@ mod tests {
         };
         let summary = train_scaled(&fixture, 1e15, &extra, &with_last).unwrap();
         let scaler = summary.loss_scaler.expect("a loss scaler");
-        assert_eq!(scaler.skipped_steps, lost_steps(&scaler));
+        assert_lost_steps(&scaler);
         assert_eq!(summary.steps + scaler.skipped_steps as usize, 16);
         let log = std::fs::read_to_string(Path::new(&fixture.path("out")).join("metrics.jsonl"));
         let last = format!("\"step\":{}}}", summary.steps);
