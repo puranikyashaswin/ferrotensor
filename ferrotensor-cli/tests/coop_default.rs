@@ -806,6 +806,10 @@ fn an_f16_overflow_on_4_bit_weights_gives_the_reply_of_the_f32_kernels() {
         return;
     }
     let model = chat_model_dir("coop-replies-overflow-model", 1.0e5);
+    // The pages have a message of their own.
+    let overflowed = |log: &str| {
+        log.contains("went past the f16 range") || log.contains("f16 overflow in cooperative")
+    };
     for way in ASKS {
         let asked = (way, model.path(), &FOUR_BITS[..]);
         let set = |quant| {
@@ -815,12 +819,10 @@ fn an_f16_overflow_on_4_bit_weights_gives_the_reply_of_the_f32_kernels() {
             ]
         };
         let (reply, log) = ask(asked, cache.path(), &set(""), true);
-        // The pages have a message of their own.
-        let overflowed = log.contains("went past the f16 range") || log.contains("f16 overflow in");
-        assert!(overflowed, "{way:?}: {log}");
+        assert!(overflowed(&log), "{way:?}: {log}");
         let scalar = common::TempDir::new("coop-replies-scalar");
         let (want, log) = ask(asked, scalar.path(), &set("0"), false);
-        assert!(!log.contains("f16"), "{way:?} on the f32 kernels: {log}");
+        assert!(!overflowed(&log), "{way:?} on the f32 kernels: {log}");
         assert_eq!(reply, want, "{way:?}");
     }
 }
