@@ -7,7 +7,7 @@ use super::{model_name, Defaults, ServeArgs, Template};
 use crate::model_id::{resolve_model, ModelSource};
 use crate::{unmet, Device, KernelTiming, ModelArgs, Prompt, Result};
 use ferrotensor_backend::{wgpu::PowerPreference, ComputeEngine, WgpuContext};
-use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, Q4Selection};
 use ferrotensor_graph::paged::PagedModel;
 use ferrotensor_graph::qwen35::Qwen35Model;
 use ferrotensor_loader::qwen35_config::{load_qwen35_config, QWEN35_MODEL_TYPES};
@@ -74,6 +74,18 @@ impl Loaded {
             dir.display()
         );
         let q4 = args.q4_selection();
+        if let Some(Q4Selection {
+            modules,
+            skip,
+            group,
+        }) = &q4
+        {
+            let (modules, skip, group) = (modules.join(","), skip.join(","), group.size());
+            eprintln!("weights: 4-bit {modules} (skip {skip:?}) in groups of {group}, other linear weights f16, routers and steering projections f32");
+        }
+        if args.q8_weights {
+            eprintln!("weights: 8-bit (groups of 32) for the linear weights, lm_head included, but for the steering projections in f32");
+        }
         let model = ctx.catch_errors(|| {
             let mut builder =
                 Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())
