@@ -174,9 +174,9 @@ fn plan_memory(
 /// The memory of the GPU that the server plans with.
 pub(super) struct Room {
     /// Bytes for the weights, those on the device included, and for what comes beside them.
-    pub(super) free: u64,
+    free: u64,
     /// Whether nothing could say how much the GPU has.
-    pub(super) assumed: bool,
+    assumed: bool,
     /// Whether it is the memory of the host.
     shared: bool,
 }
@@ -211,6 +211,33 @@ impl Room {
             shared,
         }
     }
+
+    /// Why weights of so many bytes do not fit with a cache of at least `least` bytes, of which
+    /// `cache_gb` gigabytes are wanted.
+    pub(super) fn lacks(&self, weights: u64, least: u64, cache_gb: Option<f64>) -> Option<String> {
+        let (want, alone) = (cache_gb.map(gigabytes), |_| 0);
+        let (shared, assumed) = (self.shared, self.assumed);
+        let plan = plan_memory(self.free, weights, 0, want, &alone, 0, shared, assumed);
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        let free = if assumed {
+            "GB are assumed to be there; pass --vram-mib"
+        } else {
+            "GB are free"
+        };
+        (plan.pages < least).then(|| {
+            format!(
+                "all weights take {:.1} GB on the GPU and the smallest cache {:.2} GB, with room for the steps beside them, and {:.1} {free}",
+                gb(weights),
+                gb(least),
+                gb(self.free)
+            )
+        })
+    }
+}
+
+/// The bytes of `--cache-gb`.
+fn gigabytes(gb: f64) -> u64 {
+    (gb * 1e9) as u64
 }
 
 /// Bytes per token `DecodeCache::new` allocates, counting layers without f16 loads in f32.
@@ -363,7 +390,7 @@ pub(super) fn run(
     let room = Room::of(base.ctx, vram_mib);
     let (free, assumed) = (room.free, room.assumed);
     let (ctx, kv_dt) = (base.context, args.kv_cache.dtype());
-    let want = args.cache_gb.map(|g| (g * 1e9) as u64);
+    let want = args.cache_gb.map(gigabytes);
     let r = open_cache(base, &room, weights, want, ctx, kv_dt);
     let (cache, plan, mr, mo) = match r {
         Ok(v) => v,
@@ -1805,6 +1832,27 @@ mod tests {
         assert!(more(Some(9 * g), true, false).contains("--vram-mib"));
         assert!(more(None, false, false).contains("--q4-weights"));
         assert!(!more(None, false, true).contains("--"));
+    }
+
+    /// The weights and the smallest cache of Qwen4-35B-A3B from its pack.
+    #[test]
+    fn a_model_is_loaded_only_where_a_cache_fits_beside_it() {
+        let lacks = |free: u64, assumed, cache_gb| {
+            let room = Room {
+                free: free * 1_000_000_000,
+                assumed,
+                shared: false,
+            };
+            room.lacks(20_736_299_520, 339_804_160, cache_gb)
+        };
+        assert_eq!(lacks(23, false, None), None);
+        assert_eq!(lacks(23, false, Some(0.5)), None);
+        assert!(lacks(23, false, Some(0.3)).unwrap().contains("0.34 GB"));
+        // More than the weights and the cache, but the steps take memory too.
+        let why = lacks(21, false, None).unwrap();
+        assert!(why.contains("20.7 GB") && why.contains("21.0 GB are free"));
+        assert!(!why.contains("--vram-mib"));
+        assert!(lacks(8, true, None).unwrap().contains("--vram-mib"));
     }
 
     #[test]

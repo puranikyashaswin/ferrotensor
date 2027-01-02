@@ -258,6 +258,8 @@ jobs:
         run: cargo test --release -p ferrotensor-cli --test qwen4_generate -- --ignored --test-threads=1
       - name: Qwen4 server
         run: cargo test --release -p ferrotensor-cli --bin ferrotensor serve::qwen4 -- --ignored --test-threads=1
+      - name: Qwen4 server for many clients
+        run: cargo test --release -p ferrotensor-cli --test serve_qwen35 qwen4 -- --ignored --test-threads=1
       - name: Qwen4 pack and sidecar
         run: cargo test --release -p ferrotensor-trainer --lib gguf::qwen4 -- --include-ignored --test-threads=1
 

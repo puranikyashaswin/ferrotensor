@@ -1,8 +1,10 @@
-//! Qwen3.5 and Qwen3 with experts in `ferrotensor serve`, against what `transformers` computes
-//! for a reduced model of each kind (`scripts/qwen35_reference.py`).
+//! Qwen3.5, Qwen3 with experts and Qwen4 in `ferrotensor serve`, against what `transformers`
+//! computes for a reduced model of each kind (`scripts/qwen35_reference.py` and
+//! `scripts/qwen4_reference.py`).
 //!
 //! ```text
 //! FERROTENSOR_RUN_GPU_TESTS=1 FERROTENSOR_QWEN35_TINY_FIXTURE=qwen3_5:qwen3_5_moe:qwen3_moe \
+//!   FERROTENSOR_QWEN4_PAGED_FIXTURE=qwen4 \
 //!   cargo test -p ferrotensor-cli --test serve_qwen35 -- --include-ignored --test-threads=1
 //! ```
 
@@ -95,6 +97,38 @@ fn content((status, body): (u16, Value)) -> String {
         .to_owned()
 }
 
+/// Holds the first words of eight replies that are asked for at once, twice, to the reference.
+fn eight_at_once(server: &Server, want: &Reference, dir: &Path) {
+    // Prompts of up to three pages; the later ones go on from a text that was asked before.
+    let sure = |text: usize, from: usize| {
+        let place = (from..TOKENS).find(|&at| want.next[text][at].is_some());
+        (text, place.unwrap())
+    };
+    for from in [[20, 130, 200], [90, 170, 280]] {
+        let mut asks: Vec<_> = (0..3)
+            .flat_map(|text| from.map(|at| sure(text, at)))
+            .collect();
+        asks.truncate(8);
+        let replies: Vec<String> = thread::scope(|scope| {
+            let addr = &server.addr;
+            let client = |&(text, at): &(usize, usize)| {
+                scope.spawn(move || content(ask(addr, &want.ids[text][..=at], 1)))
+            };
+            let clients: Vec<_> = asks.iter().map(client).collect();
+            clients.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        for ((text, at), reply) in asks.into_iter().zip(replies) {
+            let next = want.next[text][at].unwrap();
+            assert_eq!(
+                reply,
+                format!("w{next}"),
+                "{}, text {text}, {at}",
+                dir.display()
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
 fn qwen35_answers_eight_clients_at_once_as_the_reference_does() {
@@ -106,34 +140,7 @@ fn qwen35_answers_eight_clients_at_once_as_the_reference_does() {
         with_tokenizer(&dir, model.path());
         let server = Server::start(model.path(), &[]);
         assert!(server.log.contains("cache:") && !server.log.contains("solo cache"));
-        // Prompts of up to three pages; the later ones go on from a text that was asked before.
-        let sure = |text: usize, from: usize| {
-            let place = (from..TOKENS).find(|&at| want.next[text][at].is_some());
-            (text, place.unwrap())
-        };
-        for from in [[20, 130, 200], [90, 170, 280]] {
-            let mut asks: Vec<_> = (0..3)
-                .flat_map(|text| from.map(|at| sure(text, at)))
-                .collect();
-            asks.truncate(8);
-            let replies: Vec<String> = thread::scope(|scope| {
-                let (addr, want) = (&server.addr, &want);
-                let client = |&(text, at): &(usize, usize)| {
-                    scope.spawn(move || content(ask(addr, &want.ids[text][..=at], 1)))
-                };
-                let clients: Vec<_> = asks.iter().map(client).collect();
-                clients.into_iter().map(|c| c.join().unwrap()).collect()
-            });
-            for ((text, at), reply) in asks.into_iter().zip(replies) {
-                let next = want.next[text][at].unwrap();
-                assert_eq!(
-                    reply,
-                    format!("w{next}"),
-                    "{}, text {text}, {at}",
-                    dir.display()
-                );
-            }
-        }
+        eight_at_once(&server, &want, &dir);
     }
 }
 
@@ -184,5 +191,93 @@ fn qwen35_takes_no_adapter() {
     assert!(
         out.status.code() == Some(2) && error.contains("--lora is not supported"),
         "{error}"
+    );
+}
+
+/// The reduced Qwen4 in `from` with a tokenizer whose token `n` is the word `wn` and which takes
+/// away what the chat template puts around the message of the user.
+fn with_qwen4_tokenizer(from: &Path, to: &Path) {
+    with_tokenizer(from, to);
+    let path = to.join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let marks = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "\n",
+    ];
+    for (mark, id) in marks.into_iter().zip(VOCAB..) {
+        tokenizer["model"]["vocab"][mark] = json!(id);
+    }
+    let without =
+        |pattern: &str| json!({"type": "Replace", "pattern": {"Regex": pattern}, "content": ""});
+    tokenizer["normalizer"] = json!({"type": "Sequence", "normalizers": [
+        without(r"^<\|im_start\|>system[^<]*<\|im_end\|>\n<\|im_start\|>user\n"),
+        without(r"<\|im_end\|>\n<\|im_start\|>assistant\n<think></think>$")]});
+    tokenizer["pre_tokenizer"] = json!({"type": "Split", "pattern": {"String": " "},
+        "behavior": "Removed", "invert": false});
+    std::fs::write(&path, tokenizer.to_string()).unwrap();
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn qwen4_answers_eight_clients_at_once_as_the_reference_does() {
+    let Some(dir) = support::fixture_dir("FERROTENSOR_QWEN4_PAGED_FIXTURE") else {
+        return;
+    };
+    let (model, want) = (TempDir::new("qwen4"), reference(&dir));
+    with_qwen4_tokenizer(&dir, model.path());
+    let server = Server::start_with(model.path(), &["--context", "512"]);
+    assert!(
+        server.log.contains("cache:") && !server.log.contains("one request at a time"),
+        "{}",
+        server.log
+    );
+    eight_at_once(&server, &want, &dir);
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn qwen4_runs_one_request_at_a_time_where_a_flag_or_the_memory_asks_for_it() {
+    let Some(dir) = support::fixture_dir("FERROTENSOR_QWEN4_PAGED_FIXTURE") else {
+        return;
+    };
+    let (model, want) = (TempDir::new("qwen4-one"), reference(&dir));
+    with_qwen4_tokenizer(&dir, model.path());
+    let server = Server::start_with(model.path(), &["--context", "512", "--prefill-chunk", "8"]);
+    assert!(
+        server
+            .log
+            .contains("one request at a time: --prefill-chunk is given"),
+        "{}",
+        server.log
+    );
+    let at = (20..TOKENS).find(|&at| want.next[0][at].is_some()).unwrap();
+    let reply = content(ask(&server.addr, &want.ids[0][..=at], 1));
+    assert_eq!(reply, format!("w{}", want.next[0][at].unwrap()));
+
+    // So little holds no pool of experts either, and that server says so in its own words.
+    let refusal = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+            .args(["serve", "--port", "0", "--vram-mib", "3", "--model"])
+            .arg(model.path())
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let told = refusal(&[]);
+    assert!(
+        told.contains("one request at a time: all weights take 0.0 GB"),
+        "{told}"
+    );
+    let told = refusal(&["--cache-gb", "1"]);
+    assert!(
+        told.contains("--cache-gb is for many clients at once: all weights"),
+        "{told}"
     );
 }

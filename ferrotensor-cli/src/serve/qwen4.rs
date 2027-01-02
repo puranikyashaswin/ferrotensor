@@ -10,17 +10,22 @@
 mod prompt_cache;
 mod template;
 
+use super::many::{self, Room, Served};
 use super::tools::{self, ReplyTools};
 use super::{
     model_name, send_api_error, start_listener, ApiError, ApiResult, ChatRequest, Defaults,
     IdGenerator, Job, JobSocket, ReplyTransport, ServeArgs, Template, CLIENT_CHECK_TOKENS,
-    KEEP_ALIVE,
+    KEEP_ALIVE, MIN_CACHE_POSITIONS,
 };
-use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
+use crate::qwen4_run::{
+    self, build_run, ChatIds, Qwen4Input, Run, SlotsArg, Watcher, CLOSING_TOKENS,
+};
 use crate::reply_text::stable_tail;
-use crate::{unmet, Result};
-use ferrotensor_backend::{ComputeEngine, ErrorWatch, GpuFault, WgpuContext};
-use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
+use crate::{unmet, KernelTiming, Result};
+use ferrotensor_backend::{
+    wgpu::PowerPreference, ComputeEngine, ErrorWatch, GpuFault, WgpuContext,
+};
+use ferrotensor_graph::qwen4::{Qwen4Model, Qwen4PagedModel, Qwen4PagedOptions, Trace};
 use ferrotensor_loader::chat_template::{CallSyntax, ToolForm, CALL_CLOSE, CALL_OPEN};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
@@ -45,6 +50,10 @@ const CALL_FORM: ToolForm = ToolForm {
 /// `GOVERN_EVERY`, so that the pool of experts is looked at as often as in
 /// `chat`. Above 1 the slice is one chunk.
 const PREFILL_SLICE: usize = 8;
+
+/// Rows of a step that reads prompts beside replies. Past 2,051 tokens the indexer works row by
+/// row and a row takes some 3.6 ms on an H100, 512 of them 1.8 s in which nobody gets a word.
+const BESIDE_REPLIES: usize = 128;
 
 /// The fields of a request body whose order matters to the template.
 #[derive(Deserialize)]
@@ -80,7 +89,7 @@ fn cache_tag(
     config: &ferrotensor_loader::qwen4_config::Qwen4Config,
 ) -> Result<String> {
     let (Qwen4Input::Pack(path) | Qwen4Input::Dir(path)) = input;
-    let sidecar = match qwen4_run::sidecar_path(input, &args.qwen4) {
+    let sidecar = match qwen4_run::sidecar_path(input, &args.qwen4)? {
         Some(file) => file_stamp(&file)?,
         None => "none".to_owned(),
     };
@@ -212,10 +221,89 @@ pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
             "--max-context is not supported for qwen4_moe models; use --context",
         ));
     }
-    if args.cache_gb.is_some() {
-        return Err(unmet("--cache-gb is not supported for qwen4_moe models"));
+    match single_only(args).filter(|_| args.cache_gb.is_some()) {
+        Some(flag) => Err(unmet(format!(
+            "--cache-gb is for many clients at once, and with {flag} a qwen4_moe model serves one request at a time"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The first flag given that only the server of one request at a time has.
+fn single_only(args: &ServeArgs) -> Option<&'static str> {
+    let flags = &args.qwen4;
+    let given = [
+        (
+            "--expert-slots",
+            matches!(flags.expert_slots, SlotsArg::Fixed(_)),
+        ),
+        ("--prompt-cache", args.prompt_cache.is_some()),
+        ("--skip-experts", flags.skip_experts != 0.0),
+        ("--experts-per-token", flags.experts_per_token.is_some()),
+        ("--hyper-q4", flags.hyper_q4),
+        ("--read-ahead", flags.read_ahead.is_some()),
+        ("--prefill-chunk", flags.prefill_chunk.is_some()),
+    ];
+    given.into_iter().find_map(|(flag, is)| is.then_some(flag))
+}
+
+/// Serves many clients at once over the cache in pages, with all experts on the GPU. When this
+/// GPU cannot do that it gives back what it was given and says why.
+///
+/// # Errors
+/// For a file that cannot be read, and when the server ends with an error.
+async fn run_on_pages(
+    args: &ServeArgs,
+    input: &Qwen4Input,
+    name: &str,
+    defaults: Defaults,
+    listener: TcpListener,
+) -> Result<Option<(TcpListener, Defaults, String)>> {
+    let config = qwen4_run::load_config(input)?;
+    let tokenizer = qwen4_run::load_tokenizer(input)?;
+    let (chat, tags) = (qwen4_run::chat_ids(&tokenizer)?, CallTags::of(&tokenizer)?);
+    let sidecar = qwen4_run::sidecar_path(input, &args.qwen4)?;
+    let source = qwen4_run::open_source(input, sidecar.as_deref())?;
+    let options = Qwen4PagedOptions {
+        f16_weights: !args.model.f32_weights,
+        positions: args.qwen4.context,
+    };
+    let power = PowerPreference::HighPerformance;
+    let ctx = WgpuContext::try_new_with_timing(power, false, KernelTiming::Off).await?;
+    let ctx = Arc::new(ctx);
+    let weights = Qwen4PagedModel::weight_bytes(&config, source.as_ref(), options)?;
+    let least = qwen4_run::conversation_bytes(&config, options.positions.min(MIN_CACHE_POSITIONS));
+    let room = Room::of(&ctx, args.qwen4.vram_mib);
+    if let Some(why) = room.lacks(weights, least, args.cache_gb) {
+        return Ok(Some((listener, defaults, why)));
+    }
+    eprintln!("device: {}", ctx.adapter_info());
+    let engine = ComputeEngine::new(&ctx);
+    let (vocab, eos) = (config.vocab, config.eos);
+    let load = || Qwen4PagedModel::load(ctx.clone(), &engine, config, source, options);
+    let model = match ctx.catch_faults(load) {
+        Ok(Ok(model)) => model,
+        Ok(Err(e)) => return Ok(Some((listener, defaults, e.to_string()))),
+        Err(fault) => return Ok(Some((listener, defaults, fault.message))),
+    };
+    let served = Served {
+        ctx: &ctx,
+        engine: &engine,
+        tokenizer: &tokenizer,
+        template: None,
+        tags: Some(tags),
+        model: &model,
+        single: None,
+        vocab,
+        context: options.positions,
+        stop: vec![chat.im_end, eos],
+        // No flag makes the weights smaller.
+        q4: true,
+        // The template keeps the thought of every turn, so the next one goes on from its reply.
+        opening: 0,
+        beside_replies: BESIDE_REPLIES,
+    };
+    many::run(args, &served, name, defaults, listener)
 }
 
 /// Runs the server for a Qwen4 model until the process ends.
@@ -229,13 +317,25 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         Qwen4Input::Pack(path) => pack_name(path),
         Qwen4Input::Dir(_) => model_name(&args.model.model),
     };
-    let mut backend = Some(Backend::load(&args, &input, &name).await?);
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
+    let (listener, defaults, why) = match single_only(&args) {
+        Some(flag) => (listener, defaults, format!("{flag} is given")),
+        None => match run_on_pages(&args, &input, &name, defaults, listener).await? {
+            Some(refused) => refused,
+            None => return Ok(()),
+        },
+    };
+    if args.cache_gb.is_some() {
+        return Err(unmet(format!(
+            "--cache-gb is for many clients at once: {why}"
+        )));
+    }
+    eprintln!("serving one request at a time: {why}");
+    let mut backend = Some(Backend::load(&args, &input, &name).await?);
     let addr = listener.local_addr()?;
     let (_, jobs, acceptor) = start_listener(listener, name.clone(), defaults, None)?;
     let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
-    eprintln!("serving one request at a time: qwen4_moe uses the single-conversation cache");
     eprintln!("listening on http://{addr}");
     while let Ok(job) = jobs.recv() {
         if backend.is_none() {
@@ -796,6 +896,35 @@ mod tests {
         let args = super::super::tests::serve_args(&[]);
         let input = Qwen4Input::Dir("no/such/model".into());
         assert!(load_again(&args, &input, "tiny").is_err());
+    }
+
+    #[test]
+    fn a_flag_of_the_old_server_keeps_it_and_goes_with_no_cache_in_pages() {
+        let of = |flags: &[&str]| super::super::tests::serve_args(flags);
+        for flags in [
+            &["--expert-slots", "32"][..],
+            &["--prompt-cache", "states"],
+            &["--skip-experts", "0.1"],
+            &["--experts-per-token", "4"],
+            &["--hyper-q4"],
+            &["--read-ahead", "layer"],
+            &["--prefill-chunk", "16"],
+        ] {
+            assert_eq!(single_only(&of(flags)), Some(flags[0]));
+            assert!(validate_args(&of(flags)).is_ok());
+            let both = [flags, &["--cache-gb", "4"]].concat();
+            let refused = validate_args(&of(&both)).unwrap_err().to_string();
+            assert!(refused.contains("--cache-gb") && refused.contains(flags[0]));
+        }
+        let many = of(&[
+            "--cache-gb",
+            "4",
+            "--context",
+            "4096",
+            "--vram-mib",
+            "24000",
+        ]);
+        assert!(single_only(&many).is_none() && validate_args(&many).is_ok());
     }
 
     #[test]

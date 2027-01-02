@@ -514,6 +514,18 @@ pub(crate) fn kv_cost(config: &Qwen4Config, positions: usize) -> KvCost {
     }
 }
 
+/// The smallest cache in pages for conversations of `positions` tokens: what one of them takes
+/// in the full-attention layers, and five states of the other layers, two for the one that runs
+/// and three that are kept for its next turn.
+pub(crate) fn conversation_bytes(config: &Qwen4Config, positions: usize) -> u64 {
+    let (heads, key_dim) = (config.linear_value_heads, config.linear_key_dim);
+    let channels = 2 * config.linear_key_heads * key_dim + heads * config.linear_value_dim;
+    let state =
+        (config.linear_conv_taps - 1) * channels + heads * key_dim * config.linear_value_dim;
+    let recurrent = config.layers - kv_cost(config, positions).layers;
+    kv_cost(config, positions).total() + (5 * recurrent * state * 4) as u64
+}
+
 /// Expert slots per layer: the number of `--expert-slots`, or for `auto`
 /// what the memory of the machine allows now, from the memory that is free,
 /// inactive, purgeable or speculative, with a governor that grows and
@@ -1179,20 +1191,28 @@ fn parse_share(text: &str) -> std::result::Result<f32, String> {
 
 /// The 8-bit sidecar a run uses: the file of `--q8-sidecar`, or for a pack
 /// the file next to it with the suffix `.q8` when there is one.
-pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Option<PathBuf> {
+///
+/// # Errors
+/// For `--q8-sidecar` with a model that is not a pack.
+pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Result<Option<PathBuf>> {
     if flags.no_q8_sidecar {
-        return None;
-    }
-    if let Some(path) = &flags.q8_sidecar {
-        return Some(path.clone());
+        return Ok(None);
     }
     let Qwen4Input::Pack(pack) = input else {
-        return None;
+        return match flags.q8_sidecar {
+            None => Ok(None),
+            Some(_) => Err(unmet(
+                "--q8-sidecar goes with a 4-bit pack; a checkpoint directory has its weights in full",
+            )),
+        };
     };
+    if let Some(path) = &flags.q8_sidecar {
+        return Ok(Some(path.clone()));
+    }
     let mut name = pack.as_os_str().to_owned();
     name.push(ferrotensor_loader::q8side::SUFFIX);
     let path = PathBuf::from(name);
-    path.is_file().then_some(path)
+    Ok(path.is_file().then_some(path))
 }
 
 /// Bytes the dense core grows by with `sidecar`: its matrices at 8.5 bits a
@@ -1212,6 +1232,28 @@ fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
             Some(held.saturating_sub(weights * 9 / 16))
         })
         .sum()
+}
+
+/// Opens the weights of `input`, with those of `sidecar` in place of its own.
+pub(crate) fn open_source(
+    input: &Qwen4Input,
+    sidecar: Option<&Path>,
+) -> Result<Arc<dyn Qwen4Source>> {
+    let source: Arc<dyn Qwen4Source> = match input {
+        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
+        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    let Some(path) = sidecar else {
+        return Ok(source);
+    };
+    let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
+    eprintln!(
+        "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
+        path.display(),
+        with.tensors(),
+        with.bytes() >> 20
+    );
+    Ok(Arc::new(with))
 }
 
 /// What `build_run` hands back: the device, the built model and the pieces
@@ -1243,12 +1285,7 @@ pub(crate) async fn build_run(
     if flags.fast {
         qwen4_fast::check(flags, input, config)?;
     }
-    let sidecar = sidecar_path(input, flags);
-    if sidecar.is_some() && matches!(input, Qwen4Input::Dir(_)) {
-        return Err(unmet(
-            "--q8-sidecar goes with a 4-bit pack; a checkpoint directory has its weights in full",
-        ));
-    }
+    let sidecar = sidecar_path(input, flags)?;
     let Sizing {
         slots: expert_slots,
         governor,
@@ -1285,23 +1322,7 @@ pub(crate) async fn build_run(
             ", dense attention: no indexer".to_string()
         }
     );
-    let source: Arc<dyn Qwen4Source> = match input {
-        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
-        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
-    };
-    let source: Arc<dyn Qwen4Source> = match &sidecar {
-        Some(path) => {
-            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
-            eprintln!(
-                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
-                path.display(),
-                with.tensors(),
-                with.bytes() >> 20
-            );
-            Arc::new(with)
-        }
-        None => source,
-    };
+    let source = open_source(input, sidecar.as_deref())?;
     let options = Qwen4Options {
         f16_weights,
         positions,
@@ -2048,6 +2069,16 @@ mod tests {
             "../../ferrotensor-loader/tests/data/qwen4_real_config.json"
         ))
         .expect("config")
+    }
+
+    #[test]
+    fn the_smallest_cache_has_five_states_beside_the_keys_and_values() {
+        let config = real_config();
+        let pages = kv_cost(&config, 512).total();
+        // 30 layers with 32 x 128 x 128 values of the recurrence and 3 rows of 8192 of its
+        // convolution, in f32.
+        let state = 30 * (32 * 128 * 128 + 3 * 8192) * 4;
+        assert_eq!(conversation_bytes(&config, 512), pages + 5 * state);
     }
 
     #[test]
