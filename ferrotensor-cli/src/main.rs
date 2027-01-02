@@ -2056,10 +2056,11 @@ thread_local! {
 
 /// Checks the overflow counter after a forward. When the count grew past
 /// `before`, the staged f16 values left the f16 range and the
-/// cooperative-matrix kernels gave NaN or clamped results for them: this turns those kernels off for the rest of the process,
-/// warns once on stderr and returns how many staging threads overflowed, so
-/// the caller runs the forward again on the f32 kernels. `None` when nothing
-/// overflowed or the kernels were not routed.
+/// cooperative-matrix kernels gave NaN or clamped results for them: this
+/// turns those kernels off for the rest of the process, warns once on stderr
+/// and returns how many staging threads overflowed, so the caller runs the
+/// forward again on the f32 kernels. `None` when nothing overflowed or the
+/// kernels were not routed.
 async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Option<u64>> {
     #[cfg(test)]
     if OVERFLOW_AT.replace(OVERFLOW_AT.get().saturating_sub(1)) == 1 {
