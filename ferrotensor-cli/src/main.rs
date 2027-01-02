@@ -2048,14 +2048,23 @@ async fn coop_overflows_before(base: &Loaded) -> Result<Option<u64>> {
     }
 }
 
-/// Checks the overflow counter after a forward whose result the host has
-/// already read. When the count grew past `before`, the staged f16 values
-/// left the f16 range and the cooperative-matrix kernels gave NaN or clamped
-/// results for them: this turns those kernels off for the rest of the process,
+#[cfg(test)]
+thread_local! {
+    /// Passes until one counts as overflowed, on a device without the kernels too; 0 is never.
+    static OVERFLOW_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Checks the overflow counter after a forward. When the count grew past
+/// `before`, the staged f16 values left the f16 range and the
+/// cooperative-matrix kernels gave NaN or clamped results for them: this turns those kernels off for the rest of the process,
 /// warns once on stderr and returns how many staging threads overflowed, so
 /// the caller runs the forward again on the f32 kernels. `None` when nothing
 /// overflowed or the kernels were not routed.
 async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Option<u64>> {
+    #[cfg(test)]
+    if OVERFLOW_AT.replace(OVERFLOW_AT.get().saturating_sub(1)) == 1 {
+        return Ok(Some(1));
+    }
     let Some(before) = before else {
         return Ok(None);
     };
@@ -2353,7 +2362,7 @@ struct GenerateSummary {
     prefill_seconds: f32,
     kv_cache: bool,
     /// Staging threads that went past the f16 range in the cooperative-matrix
-    /// kernels of the prompt's pass, which then ran again on the f32 kernels;
+    /// kernels, in passes that then ran again on the f32 kernels;
     /// 0 when none did.
     f16_overflows: u64,
     /// Guessed tokens that went into a pass of `--speculate`; 0 without it.
@@ -2648,8 +2657,8 @@ struct Decoded {
     draft_proposed: usize,
     /// Guessed tokens that were the model's own pick.
     draft_accepted: usize,
-    /// Staging threads of the prompt's pass that went past the f16 range, so
-    /// the pass ran again on the f32 kernels; 0 when none did.
+    /// Staging threads of a pass that went past the f16 range, so the pass
+    /// ran again on the f32 kernels; 0 when none did.
     f16_overflows: u64,
 }
 
@@ -2719,22 +2728,9 @@ async fn generate_with(
     if let (Some(chunk), Some(c)) = (prefill_chunk.filter(|&n| n > 0), cache.as_deref_mut()) {
         while prompt.ids.len().saturating_sub(c.ids.len()) > chunk {
             let from = c.ids.len();
-            let cb = if coop_may_run(base, chunk) {
-                coop_overflows_before(base).await?
-            } else {
-                None
-            };
-            loop {
-                drop(no_grad(|| {
-                    c.feed(base, model, &prompt.ids[from..from + chunk])
-                }));
-                base.ctx.try_synchronize()?;
-                let Some(g) = coop_overflow_fallback(base, cb).await? else {
-                    break;
-                };
-                f16_overflows += g;
-                c.ids.truncate(from);
-            }
+            let ids = &prompt.ids[from..from + chunk];
+            drop(next_logits(base, model, ids, Some(c), &mut f16_overflows).await?);
+            base.ctx.try_synchronize()?;
             if on_step.as_deref_mut().is_some_and(|f| !f(None)) {
                 return Ok(Decoded {
                     cached_tokens,
@@ -2747,48 +2743,19 @@ async fn generate_with(
         }
     }
     let prompt_from = cache.as_deref().map_or(0, |c| c.ids.len());
-    // A prompt pass of fewer rows than the coop kernels take runs on the f32
-    // kernels, so it needs no overflow check and no counter readbacks.
-    let prompt_rows = if cache.is_some() {
-        prompt.ids.len() - prompt_from
-    } else {
-        tokens.len()
-    };
-    let coop_before = if coop_may_run(base, prompt_rows) {
-        coop_overflows_before(base).await?
-    } else {
-        None
-    };
     let speculate = draft_tokens > 0 && cache.is_some() && sampler.is_greedy();
     let ahead = !speculate
         && cache.is_some()
         && sampler.is_greedy()
         && model.supports_token_buffer(&base.engine);
-    // The prompt's pass is the one that can run on the cooperative-matrix
-    // kernels (one-token passes are too short for them). When their f16
-    // staging overflowed, the pass runs again on the f32 kernels.
-    let (mut next, first_picks) = loop {
-        let logits = no_grad(|| match cache.as_deref_mut() {
-            Some(c) => c.feed(base, model, &prompt.ids[prompt_from..]),
-            None => last_row_logits(base, model, &tokens),
-        });
-        let (next, first_picks) = if ahead {
-            let picks = argmax_buffer(base, &logits.data);
-            let ids = picks.to_vec(&base.ctx).await?;
-            (ids.last().map_or(0, |id| id.to_bits()), Some(picks))
-        } else {
-            (sample_last_row(base, sampler, &logits.data).await?, None)
-        };
-        match coop_overflow_fallback(base, coop_before).await? {
-            Some(grown) => {
-                f16_overflows += grown;
-                if let Some(c) = cache.as_deref_mut() {
-                    // The keys and values of the rerun overwrite the same positions.
-                    c.ids.truncate(prompt_from);
-                }
-            }
-            None => break (next, first_picks),
-        }
+    let ids = &prompt.ids[prompt_from..];
+    let logits = next_logits(base, model, ids, cache.as_deref_mut(), &mut f16_overflows).await?;
+    let (mut next, first_picks) = if ahead {
+        let picks = argmax_buffer(base, &logits.data);
+        let ids = picks.to_vec(&base.ctx).await?;
+        (ids.last().map_or(0, |id| id.to_bits()), Some(picks))
+    } else {
+        (sample_last_row(base, sampler, &logits.data).await?, None)
     };
     let prefill = start.elapsed();
     let after_prefill = profile_report::GpuMark::now(&base.ctx);
@@ -2858,10 +2825,11 @@ async fn generate_with(
         if generated.len() == max_new || halted {
             break;
         }
-        let logits = no_grad(|| match cache.as_deref_mut() {
-            Some(c) => c.feed(base, model, &[next]),
-            None => last_row_logits(base, model, &tokens),
-        });
+        let (ids, cache) = match cache.as_deref_mut() {
+            Some(c) => (&[next][..], Some(c)),
+            None => (&tokens[..], None),
+        };
+        let logits = next_logits(base, model, ids, cache, &mut f16_overflows).await?;
         next = sample_last_row(base, sampler, &logits.data).await?;
         decode_steps += 1;
     }
@@ -2879,6 +2847,39 @@ async fn generate_with(
         draft_accepted: 0,
         f16_overflows,
     })
+}
+
+/// Logits of the last of `ids`, which follow the tokens in `cache` or are all of them without
+/// one. A pass that overflowed f16 on the cooperative-matrix kernels runs again on the f32 ones
+/// and is counted in `overflows`. The caller samples only after that, so a repeated pass draws
+/// no second random number.
+async fn next_logits(
+    base: &Loaded,
+    model: &Lfm2Model,
+    ids: &[u32],
+    mut cache: Option<&mut DecodeCache>,
+    overflows: &mut u64,
+) -> Result<ferrotensor_autograd::Tensor> {
+    // A pass too short for those kernels needs no check and no counter readback.
+    let before = if coop_may_run(base, ids.len()) {
+        coop_overflows_before(base).await?
+    } else {
+        None
+    };
+    loop {
+        let logits = no_grad(|| match cache.as_deref_mut() {
+            Some(c) => c.feed(base, model, ids),
+            None => last_row_logits(base, model, ids),
+        });
+        let Some(grown) = coop_overflow_fallback(base, before).await? else {
+            return Ok(logits);
+        };
+        *overflows += grown;
+        if let Some(c) = cache.as_deref_mut() {
+            // The keys and values of the rerun overwrite the same positions.
+            c.ids.truncate(c.ids.len() - ids.len());
+        }
+    }
 }
 
 /// A decode step that has been recorded and submitted: the GPU buffer that
@@ -6908,6 +6909,57 @@ mod tests {
             fed = vec![expected];
         }
         assert_eq!(cache.ids.len(), INPUT.len() + steps - 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every pass of a reply looks for values that f16 could not hold, and one that runs again
+    /// draws no second random number: a seeded reply is that of a run without an overflow.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_pass_that_runs_again_leaves_a_seeded_reply_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-rerun-{}", std::process::id()));
+        let base = tiny_base(&dir);
+        let model = build_model(&base, None, false).unwrap();
+        let prompt = Prompt {
+            ids: INPUT.to_vec(),
+            ..Default::default()
+        };
+        let max_new = 6;
+        let reply = |cached: bool, overflow_at: usize| {
+            let capacity = INPUT.len() + max_new;
+            let mut cache = cached
+                .then(|| DecodeCache::new(&base, &model, capacity, KvCacheDtype::F32).unwrap());
+            let mut sampler = Sampler::new(1.0, 0, 1.0, Some(7));
+            let mut ids = Vec::new();
+            let mut keep = |id: Option<u32>| {
+                ids.extend(id);
+                true
+            };
+            OVERFLOW_AT.set(overflow_at);
+            let decoded = pollster::block_on(generate_with(
+                &base,
+                &model,
+                &prompt,
+                max_new,
+                &mut sampler,
+                cache.as_mut(),
+                0,
+                Some(3),
+                |_| {},
+                Some(&mut keep),
+            ));
+            (ids, decoded.unwrap().f16_overflows)
+        };
+        for cached in [false, true] {
+            let (calm, overflows) = reply(cached, 0);
+            assert_eq!((calm.len(), overflows), (max_new, 0));
+            // The prompt goes into a cache in three pieces, and the last token into no pass.
+            let passes = if cached { 3 } else { 1 } + max_new - 1;
+            for pass in 1..=passes {
+                let label = format!("pass {pass}, with a cache: {cached}");
+                assert_eq!(reply(cached, pass), (calm.clone(), 1), "{label}");
+            }
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
